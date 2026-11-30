@@ -14,7 +14,8 @@
 | --- | --- |
 | `src/index.ts` | 包入口，重新导出各模块的公开接口 |
 | `src/locate.ts` | `locatePi`、最低 pi 版本（`MIN_PI_VERSION`）和版本是否受支持的判断 |
-| `src/pirules.ts` | `checkPiRules`：加载所给 pi 的私有模块，用差分向量比对参数解析和路径规则 |
+| `src/pirules.ts` | `checkPiRules`：拉起比对子进程、解析它的结果、按 pi 包目录和版本缓存 |
+| `src/pirules-child.ts` | 比对子进程：加载所给 pi 的私有模块，用差分向量比对参数解析和路径规则，核对文件类工具用的路径函数 |
 | `src/pirules-vectors.ts` | 差分向量，`checkPiRules` 和测试共用 |
 | `pi-tested.json` | hostkit 的已测名单，只供 CI 使用，见 [design.md](design.md#pi-版本) |
 | `scripts/pi-tested.mjs` | 读写已测名单：输出 CI 矩阵、判断某个版本的次版本线是否已在名单中、把版本加进名单 |
@@ -88,7 +89,7 @@ npm test
 | `test/cgroup-faults.test.mjs` | cgroup 旧内核退回、逐 PID 信号与查询错误、部分/最终列举失败、已知身份及未知哨兵、独立 pi 保底 |
 | `test/windows-mutex.test.mjs` | Windows mutex 的 owner、DACL、跨进程互斥、真实异主对象拒绝；CI 不允许异主测试跳过 |
 | `test/piargs.test.mjs` | pi 参数解析，含 `--agent-dir` 预解析 |
-| `test/pirules.test.mjs` | `checkPiRules`：与所装 pi 的差分比对、缓存，以及用假 pi 包构造的 `mismatch` 和 `unverifiable` |
+| `test/pirules.test.mjs` | `checkPiRules`：与所装 pi 的差分比对、缓存、原地升级、不影响宿主进程，以及用假 pi 包构造的 `mismatch` 和 `unverifiable`（含子进程崩溃和超时） |
 | `test/pi-tested.test.mjs` | 已测名单的格式、CI 矩阵和加入新版本 |
 | `test/gate.test.mjs` | 启动门闩本身：用 `test/fixtures/marker-entry.mjs` 代替 pi 的入口，检查拒绝放行时入口没有加载、放行后入口拿到的参数和下一行输入 |
 | `test/paths.test.mjs` | 真实路径、比较键和 `--session` 路径；与所装 pi 的差分比对在 `test/pirules.test.mjs` |
@@ -150,11 +151,11 @@ npm test
 
 ### 跟踪 pi 最新版
 
-`.github/workflows/pi-latest.yml` 每天 UTC 02:23 在默认分支上运行，也可以手动触发；手动触发时可以用 `version` 输入指定要测的版本，留空时取 npm 上 `@earendil-works/pi-coding-agent` 的 `latest` 标签。
+`.github/workflows/pi-latest.yml` 每天 UTC 02:23 在默认分支上运行，也可以手动触发；手动触发时可以用 `version` 输入指定要测的版本，留空时取 npm 上 `@earendil-works/pi-coding-agent` 最新的正式版（`scripts/pi-tested.mjs latest` 从 `npm view … versions --json` 中挑选）。`latest` 标签可能指向预发布版，所以不用它。
 
 1. `确定 pi 版本`：版本不是 `x.y.z` 正式版时失败退出；输出版本、次版本线和这条线是否已在名单中。
 2. `test`：用这个版本调用 `test.yml` 跑三平台全量测试。次版本线已在名单中时也照常测试，以便发现补丁版本带来的问题。
-3. `开 PR 加入已测名单`：测试通过且次版本线不在名单中时，从测过的提交开分支 `pi-tested/<版本>-<运行编号>`，用 `scripts/pi-tested.mjs add` 修改名单，向触发运行的分支开 PR，再用 `gh workflow run ci.yml --ref <分支>` 触发一次普通 CI。`GITHUB_TOKEN` 开的 PR 不会直接运行 CI：GitHub 为它建的 `pull_request` 运行处于等待批准（`action_required`）状态，维护者在 PR 上批准后才执行；手动触发的那次 CI 不显示在 PR 的检查列表里，PR 描述中有它的链接。目标分支上已有同标题、未关闭的 PR 时不再开。
+3. `开 PR 加入已测名单`：测试通过且次版本线不在名单中时，从测过的提交开分支 `pi-tested/<目标分支>/<版本>`，用 `scripts/pi-tested.mjs add` 修改名单，向触发运行的分支（目标分支）开 PR，再用 `gh workflow run ci.yml --ref <分支>` 触发一次普通 CI。`GITHUB_TOKEN` 开的 PR 不会直接运行 CI：GitHub 为它建的 `pull_request` 运行处于等待批准（`action_required`）状态，维护者在 PR 上批准后才执行；手动触发的那次 CI 不显示在 PR 的检查列表里，PR 描述中有它的链接。这一步可以重跑，每一步都先看是否已经做过：从这个分支开到目标分支的未关闭 PR 已存在时不再开；分支已存在而没有 PR 时，确认分支上的名单确实加了这个版本，再用它开 PR（不一致时报错）；分支上已有手动触发的 CI 运行时不再触发。所以 PR 开好后触发 CI 失败的，重跑这个任务即可补上。
 4. `开 issue 报告失败`：测试失败时开标题为“pi <版本> 未通过 CI 测试”的 issue；已有同标题、未关闭的 issue 时在其中追加评论。
 
 权限按任务给出：workflow 默认没有权限；读名单和测试只有 `contents: read`；开 PR 的任务有 `contents: write`、`pull-requests: write`、`actions: write`；开 issue 的任务只有 `issues: write`。开 PR 需要在仓库设置中打开“Allow GitHub Actions to create and approve pull requests”（API 字段 `can_approve_pull_request_reviews`）。public 仓库 60 天没有提交时 GitHub 会停用定时任务，需要在 Actions 页面重新启用。
@@ -171,4 +172,5 @@ npm test
 - **`pi-hostkit/paths`**：`src/paths.ts` 不导入 `src/native.ts` 或其他会加载原生模块的文件，因为这个入口在 pi 进程里的扩展中使用。
 - **发信号和终止进程**：一律经过核对进程身份的函数（POSIX 用 `src/proctable.ts` 的 `signalProcess`，Linux 上经 pidfd；Windows 用按创建时间核对的 `terminateProcess`），不直接对 PID 调用 `process.kill`。没有 `cgroup.kill` 的内核上逐个终止 scope 成员时，同样经 `signalProcess`，并在发信号前核对该进程仍在这个 scope 里。
 - **进程表遍历**：按父子关系找后代用内部 `verifiedDescendants`，它在读完进程表后重新核对每个父进程，丢掉经由已换了进程的 PID 找到的行。快照提供逐父核对函数，将查询错误记入报告并只否决相关分支。`stopCgroup` 的调用方必须确认是 hostkit 自己的 scope，并提供有界的 settle 等待。
-- **pi 参数规则**：`src/piargs.ts` 照搬 pi 1.7.0 的 `applyAgentDirArg` 和 `parseArgs`（`parseArgs` 在 1.5.0 到 1.7.0 之间只有帮助文本和 `resumeFlags` 不同），`checkPiRules` 与所装 pi 的实现做差分比对。pi 增减选项或在 `main` 中增加参数预处理时同步修改，并补充差分向量。
+- **pi 参数规则**：`src/piargs.ts` 照搬 pi 1.7.0 的 `applyAgentDirArg` 和 `parseArgs`（`parseArgs` 在 1.5.0 到 1.7.0 之间只有帮助文本和 `resumeFlags` 不同），`checkPiRules` 与所装 pi 的实现做差分比对。pi 增减选项或在 `main` 中增加参数预处理时同步修改，并补充差分向量。新的预处理让同一组参数在新旧版本中含义不同时，在 `PiArgRules` 中加一套规则：`src/locks.ts` 从命令行判断会话时对所有规则取保守的结论。
+- **工具用的路径函数**：pi 的文件类工具改用别的路径函数时，`checkPiRules` 返回 `unverifiable`。核对新函数的规则后，同步修改 `src/paths.ts`、`src/pirules-child.ts` 的比对和 `TOOL_PATH_IMPORTS`，以及 `test/pirules.test.mjs` 的 `TOOL_IMPORTS`。
