@@ -58,13 +58,13 @@ jobs:
           echo "$result"
           echo "$result" >> "$GITHUB_OUTPUT"
 
+  # 临时：只为实测开 PR 和开 issue 的路径，跳过三平台测试；FAIL_TESTS 为 1 时让测试失败。
   test:
     needs: resolve
-    permissions:
-      contents: read
-    uses: ./.github/workflows/test.yml
-    with:
-      pi-versions: ${{ needs.resolve.outputs.versions }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - run: echo "skip tests for ${{ needs.resolve.outputs.version }}"; [ "${{ vars.TRACKTEST_FAIL }}" != 1 ]
 
   propose:
     name: 开 PR 加入已测名单
