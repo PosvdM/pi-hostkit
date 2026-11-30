@@ -1,10 +1,14 @@
 import { environmentIndependentPath } from "./paths.js";
 
-// 照搬 pi `parseArgs`（dist/cli/args.js）的规则：哪些参数取下一个值、`--` 结束选项、
-// `@file` 参数和未知选项，只保留 hostkit 需要的字段。pi 1.5.0 和 1.6.0 的 args.js 只有
-// 帮助文本不同。test/piargs.test.mjs 与所装 pi 的解析器逐项比对，支持新的 pi 版本前先跑它。
+// 照搬 pi `main` 解析参数的两步：先取走 `--agent-dir <dir>`（dist/cli/agent-dir-arg.js，
+// pi 1.7.0 起），再按 `parseArgs`（dist/cli/args.js）的规则处理剩下的参数：哪些参数取下一个值、
+// `--` 结束选项、`@file` 参数和未知选项，只保留 hostkit 需要的字段。pi 1.5.x、1.6.x 没有第一步，
+// 对这两个版本线，含 `--agent-dir` 的参数在这里的结果比 pi 保守（见 docs/design.md 的“参数镜像”）。
+// src/pirules.ts 的差分向量与所装 pi 的解析器逐项比对。
 
 export interface PiArgs {
+  /** `--agent-dir` 的值。 */
+  agentDir?: string;
   mode?: string;
   session?: string;
   sessionId?: string;
@@ -23,7 +27,7 @@ export interface PiArgs {
   errors: string[];
 }
 
-/** pi `getToolListError`（dist/core/settings-manager.js，1.5.0 和 1.6.0 相同）。 */
+/** pi `getToolListError`（dist/core/settings-manager.js，1.5.0 到 1.7.0 相同）。 */
 function toolListError(entries: string[]): string | undefined {
   const modifiers = entries.filter((e) => e.startsWith("+") || e.startsWith("-"));
   if (modifiers.length === 0) return undefined;
@@ -89,8 +93,36 @@ const FLAGS = new Set([
   "--offline",
 ]);
 
-export function parsePiArgs(args: readonly string[]): PiArgs {
+/**
+ * pi `applyAgentDirArg`：取走 `--` 之前所有的 `--agent-dir <dir>`，后出现的覆盖先出现的。
+ * 不管下一个参数长什么样都取作值；缺值（包括空字符串）时 pi 报错退出。
+ */
+function takeAgentDir(args: readonly string[], result: PiArgs): string[] | undefined {
+  const rest: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--") {
+      rest.push(...args.slice(i));
+      break;
+    }
+    if (arg !== "--agent-dir") {
+      rest.push(arg);
+      continue;
+    }
+    const value = args[++i];
+    if (!value) {
+      result.errors.push("--agent-dir requires a directory");
+      return undefined;
+    }
+    result.agentDir = value;
+  }
+  return rest;
+}
+
+export function parsePiArgs(input: readonly string[]): PiArgs {
   const result: PiArgs = { errors: [], fileArgs: 0 };
+  const args = takeAgentDir(input, result);
+  if (!args) return result;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (arg === "--") {
@@ -164,7 +196,7 @@ export function parsePiArgs(args: readonly string[]): PiArgs {
 }
 
 /**
- * 按 pi 1.5.0 和 1.6.0 的 `main`、`createSessionManager`，求以 `args` 启动的 pi 在
+ * 按 pi 1.5.0 到 1.7.0 的 `main`、`createSessionManager`，求以 `args` 启动的 pi 在
  * RPC 模式下写入的会话文件。pi 不会以 RPC 模式写入按路径给出的文件时返回 `{}`：
  * 解析出错、`--version`、`--export`、不是 RPC 模式、RPC 模式下有 `@file` 参数、
  * `--fork`、`--session-id` 与 `--session` 同时出现、`--no-session`、`--help`、

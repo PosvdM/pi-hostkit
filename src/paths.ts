@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 // 路径规则照搬 pi 的 dist/utils/paths.js（normalizePath、resolvePath、
 // normalizeWindowsShellPath）和 dist/core/tools/path-utils.js（resolveToCwd、
 // resolveReadPath），这里检查过的路径就是 pi 实际打开的文件。这两个文件在 pi 1.5.0
-// 和 1.6.0 中相同。test/paths.test.mjs 与所装 pi 逐项比对，支持新的 pi 版本前先跑它。
+// 到 1.7.0 中相同。src/pirules.ts 的差分向量与所装 pi 逐项比对。
 
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 const NARROW_NO_BREAK_SPACE = "\u202F";

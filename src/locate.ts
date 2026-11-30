@@ -5,17 +5,27 @@ import path from "node:path";
 import { resolveToolPath } from "./paths.js";
 
 export const PI_PACKAGE_NAME = "@earendil-works/pi-coding-agent";
-/** 支持的 pi 版本：`>=1.5.0 <1.7.0`，即 1.5.x 和 1.6.x。 */
-export const SUPPORTED_PI_RANGE = { min: [1, 5, 0], below: [1, 7, 0] } as const;
+/** 支持的最低 pi 版本。更早的版本与 hostkit 不兼容。 */
+export const MIN_PI_VERSION = "1.5.0";
+/**
+ * 支持的 pi 版本范围，没有上限：不低于 `MIN_PI_VERSION` 的正式版都支持。
+ * 实际测过哪些版本由各宿主自己的已测名单记录，见 docs/design.md 的“pi 版本”。
+ */
+export const SUPPORTED_PI_RANGE = `>=${MIN_PI_VERSION}`;
+
+/** pi 版本不受支持的原因。 */
+export type PiUnsupportedReason = "too-old" | "prerelease" | "unparseable";
 
 export interface PiInstall {
   /** `@earendil-works/pi-coding-agent` package directory (real path). */
   packageDir: string;
-  /** package.json 的 `bin.pi`，1.5.x 和 1.6.x 中为 `dist/bundle/cli.js`。 */
+  /** package.json 的 `bin.pi`，1.5.0 起为 `dist/bundle/cli.js`。 */
   cliEntry: string;
   version: string;
-  /** Whether `version` is within `SUPPORTED_PI_RANGE`. */
+  /** `version` 是否受支持，判断规则同 `isSupportedPiVersion`。 */
   supported: boolean;
+  /** `supported` 为 false 时的原因；`supported` 为 true 时没有这个字段。 */
+  unsupportedReason?: PiUnsupportedReason;
 }
 
 export interface LocatePiOptions {
@@ -27,16 +37,28 @@ function hostkitError(code: string, message: string): Error {
   return Object.assign(new Error(message), { code });
 }
 
-/** True for `x.y.z` (no prerelease) within the supported range. */
+const MIN_VERSION_PARTS = MIN_PI_VERSION.split(".").map(Number);
+
+/**
+ * 版本不受支持的原因，受支持时返回 undefined。只认 `x.y.z` 和 `x.y.z-<预发布标识>` 两种写法，
+ * 其他写法（含构建元数据）都算解析不了。核心版本低于最低版本时报 `too-old`，优先于 `prerelease`。
+ */
+export function piUnsupportedReason(version: string): PiUnsupportedReason | undefined {
+  const match = /^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?$/.exec(version);
+  if (!match) return "unparseable";
+  const v = match.slice(1, 4).map(Number);
+  for (let i = 0; i < 3; i++) {
+    if (v[i] !== MIN_VERSION_PARTS[i]) {
+      if (v[i]! < MIN_VERSION_PARTS[i]!) return "too-old";
+      break;
+    }
+  }
+  return match[4] ? "prerelease" : undefined;
+}
+
+/** 版本能解析、不是预发布版、不低于 `MIN_PI_VERSION` 时为 true。 */
 export function isSupportedPiVersion(version: string): boolean {
-  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
-  if (!match) return false;
-  const v = match.slice(1).map(Number);
-  const cmp = (a: readonly number[], b: readonly number[]) => {
-    for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i]! - b[i]!;
-    return 0;
-  };
-  return cmp(v, SUPPORTED_PI_RANGE.min) >= 0 && cmp(v, SUPPORTED_PI_RANGE.below) < 0;
+  return piUnsupportedReason(version) === undefined;
 }
 
 function missingInstall(error: unknown): boolean {
@@ -74,7 +96,10 @@ async function installAt(dir: string): Promise<PiInstall> {
     throw hostkitError("EHOSTKIT_PI_NOT_FOUND", `pi entry ${cliEntry} is not a file`);
   }
   const version = String(pkg.version ?? "");
-  return { packageDir, cliEntry, version, supported: isSupportedPiVersion(version) };
+  const unsupportedReason = piUnsupportedReason(version);
+  return unsupportedReason
+    ? { packageDir, cliEntry, version, supported: false, unsupportedReason }
+    : { packageDir, cliEntry, version, supported: true };
 }
 
 async function fromPiPath(piPath: string): Promise<PiInstall> {
@@ -154,7 +179,8 @@ let globalRoot: Promise<string> | undefined;
  * `PI_MANAGED_INSTALL_ROOT`, `PI_CODING_AGENT_DIR/install`, then `~/.pi/agent/install`.
  * The npm root is cached for the lifetime of the process. Throws
  * `EHOSTKIT_PI_NOT_FOUND` when pi is not found.
- * Callers refuse to start managed sessions when `supported` is false.
+ * Callers refuse to start managed sessions when `supported` is false. Supported
+ * versions the host has not tested still run; see `checkPiRules`.
  */
 export async function locatePi(opts: LocatePiOptions = {}): Promise<PiInstall> {
   if (opts.piPath) return fromPiPath(opts.piPath);
