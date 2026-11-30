@@ -1,69 +1,36 @@
 import assert from "node:assert/strict";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
-import { before, describe, test } from "node:test";
+import { describe, test } from "node:test";
 import { parsePiArgs, rpcSessionFile, hasOnlyExplicitSession } from "../dist/piargs.js";
-import { piInstall } from "./helpers.mjs";
 
-let piParse;
-before(async () => {
-  const { packageDir } = await piInstall();
-  ({ parseArgs: piParse } = await import(pathToFileURL(path.join(packageDir, "dist", "cli", "args.js")).href));
-});
+// 与所装 pi 的差分比对在 test/pirules.test.mjs（checkPiRules），向量在 src/pirules-vectors.ts。
 
 const abs = path.resolve("/tmp/s/a.jsonl");
-const cases = [
-  ["--mode", "rpc", "--session", abs],
-  ["--mode", "rpc", "--continue", "--", "--session", abs],
-  ["--mode", "rpc", "--session", abs, "--continue"],
-  ["--mode", "rpc", `--session=${abs}`],
-  ["--mode=rpc", "--session", abs],
-  ["--mode", "rpc", "--session"],
-  ["--mode", "--session", abs],
-  ["--mode", "json", "--session", abs],
-  ["--mode", "rpc", "--model", "--session", abs],
-  ["--mode", "rpc", "--x-flag", "--session", abs],
-  ["--mode", "rpc", "--x-flag", "value", "--session", abs],
-  ["--mode", "rpc", "--x-flag", "@file", "--session", abs],
-  ["--mode", "rpc", "-p", "--session", abs],
-  ["--mode", "rpc", "-p", "message", "--session", abs],
-  ["--mode", "rpc", "-p", "---x", "--session", abs],
-  ["--mode", "rpc", "--list-models", "--session", abs],
-  ["--mode", "rpc", "--list-models", "gpt", "--session", abs],
-  ["--mode", "rpc", "--use-theme", "--session", abs],
-  ["--mode", "rpc", "--tui-mode", "odd", "--session", abs],
-  ["--mode", "rpc", "-n", "--session", abs],
-  ["--mode", "rpc", "--session-id", "abc", "--session", abs],
-  ["--mode", "rpc", "--fork", abs],
-  ["--mode", "rpc", "--no-session", "--session", abs],
-  ["--mode", "rpc", "-r", "-c", "-h", "-v", "--export", "out.html"],
-  ["--mode", "rpc", "-zz", "--session", abs],
-  ["--mode", "rpc", "-e", "--session", abs],
-  ["--mode", "rpc", "--offline", "-ne", "-ns", "-np", "--no-themes", "-e", "/x/ext.ts", "--session", abs],
-  ["--session", abs, "--mode"],
-  ["--mode", "rpc", "--thinking", "bogus", "--session", abs],
-  ["--mode", "rpc", "--tools", "+bash,read", "--session", abs],
-  ["--mode", "rpc", "-t", "+bash,-read", "--session", abs],
-  ["--mode", "rpc", "--tools", "+ba*", "--session", abs],
-  ["--mode", "rpc", "--tools", "read, grep ,", "--session", abs],
-  ["--mode", "rpc", "--exclude-tools", "+bash,read", "--session", abs],
-  ["--mode", "rpc", "@notes.md", "--session", abs],
-  ["--mode", "rpc", "--session", abs, "--", "@a", "b"],
-  ["--mode", "rpc", "--session-id", "x", "--session", abs],
-];
 
-describe("parsePiArgs (differential against the installed pi parseArgs)", () => {
-  test("session-related fields and errors match pi", () => {
-    for (const args of cases) {
-      const mine = parsePiArgs(args);
-      const theirs = piParse(args);
-      const label = JSON.stringify(args);
-      for (const key of ["mode", "session", "sessionId", "fork", "continue", "resume", "noSession", "help", "version", "print", "export", "listModels"]) {
-        assert.equal(mine[key], theirs[key], `${key} for ${label}`);
-      }
-      assert.equal(mine.errors.length > 0, theirs.diagnostics.some((d) => d.type === "error"), `errors for ${label}`);
-      assert.equal(mine.fileArgs, theirs.fileArgs.length, `fileArgs for ${label}`);
+describe("--agent-dir (pi 1.7.0 applyAgentDirArg)", () => {
+  test("is taken with the next argument, whatever it looks like, before parseArgs", () => {
+    assert.deepEqual(rpcSessionFile(["--mode", "rpc", "--agent-dir", "/x", "--session", abs]), { file: abs });
+    assert.equal(parsePiArgs(["--mode", "rpc", "--agent-dir", "/x", "--session", abs]).agentDir, "/x");
+    // --session 被当作 --agent-dir 的值，abs 变成消息。
+    assert.deepEqual(rpcSessionFile(["--mode", "rpc", "--agent-dir", "--session", abs]), {});
+    assert.deepEqual(rpcSessionFile(["--mode", "rpc", "--agent-dir", "@x", "--session", abs]), { file: abs });
+    assert.deepEqual(rpcSessionFile(["--mode", "rpc", "--agent-dir", "-x", "--session", abs]), { file: abs });
+    // --mode 被取走，rpc 变成消息，不是 RPC 模式。
+    assert.deepEqual(rpcSessionFile(["--agent-dir", "--mode", "rpc", "--session", abs]), {});
+    assert.equal(parsePiArgs(["--agent-dir", "/x", "--agent-dir", "/y"]).agentDir, "/y");
+  });
+
+  test("a missing or empty value makes pi exit", () => {
+    for (const args of [["--mode", "rpc", "--session", abs, "--agent-dir"], ["--mode", "rpc", "--session", abs, "--agent-dir", ""]]) {
+      assert.ok(parsePiArgs(args).errors.length > 0, JSON.stringify(args));
+      assert.deepEqual(rpcSessionFile(args), {}, JSON.stringify(args));
     }
+  });
+
+  test("is not taken after -- or in the --agent-dir=value form", () => {
+    assert.equal(parsePiArgs(["--mode", "rpc", "--session", abs, "--", "--agent-dir"]).errors.length, 0);
+    assert.equal(parsePiArgs(["--mode", "rpc", "--agent-dir=/x", "--session", abs]).agentDir, undefined);
+    assert.deepEqual(rpcSessionFile(["--mode", "rpc", "--agent-dir=/x", "--session", abs]), { file: abs });
   });
 });
 

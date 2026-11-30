@@ -3,7 +3,7 @@ import { environmentIndependentPath } from "./paths.js";
 // 照搬 pi `main` 解析参数的两步：先取走 `--agent-dir <dir>`（dist/cli/agent-dir-arg.js，
 // pi 1.7.0 起），再按 `parseArgs`（dist/cli/args.js）的规则处理剩下的参数：哪些参数取下一个值、
 // `--` 结束选项、`@file` 参数和未知选项，只保留 hostkit 需要的字段。pi 1.5.x、1.6.x 没有第一步，
-// 对这两个版本线，含 `--agent-dir` 的参数在这里的结果比 pi 保守（见 docs/design.md 的“参数镜像”）。
+// 含 `--agent-dir` 的参数在这里的结果和这两个版本线的 pi 不同，见 docs/design.md 的“pi 参数规则”。
 // src/pirules.ts 的差分向量与所装 pi 的解析器逐项比对。
 
 export interface PiArgs {

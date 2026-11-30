@@ -10,6 +10,8 @@ import {
   filesystemInfo,
   isSupportedPiVersion,
   locatePi,
+  MIN_PI_VERSION,
+  SUPPORTED_PI_RANGE,
   writePrivateFile,
 } from "../dist/index.js";
 import { isWin, piInstall, tempDir } from "./helpers.mjs";
@@ -88,16 +90,18 @@ describe("local file system", () => {
 });
 
 describe("locatePi", () => {
-  test("version range is >=1.5.0 <1.7.0 without prereleases", () => {
-    for (const v of ["1.5.0", "1.5.9", "1.5.12", "1.6.0", "1.6.9", "1.6.12"]) assert.equal(isSupportedPiVersion(v), true, v);
-    for (const v of ["1.4.9", "1.7.0", "1.10.0", "2.0.0", "1.5.0-rc.1", "1.6.1-beta.1", "1.6", ""]) {
+  test("version range is >=1.5.0 with no upper bound and no prereleases", () => {
+    assert.equal(MIN_PI_VERSION, "1.5.0");
+    assert.equal(SUPPORTED_PI_RANGE, ">=1.5.0");
+    for (const v of ["1.5.0", "1.5.12", "1.6.9", "1.7.0", "1.10.0", "2.0.0", "10.0.0"]) assert.equal(isSupportedPiVersion(v), true, v);
+    for (const v of ["0.99.9", "1.4.9", "1.4.99", "1.5.0-rc.1", "1.7.0-beta.1", "1.4.0-rc.1", "1.7", "1.7.0+build", "v1.7.0", ""]) {
       assert.equal(isSupportedPiVersion(v), false, v);
     }
   });
 
   test("piPath accepts the package directory or cli.js", async () => {
     const pi = await piInstall();
-    assert.equal(pi.supported, true, `tests need pi 1.5.x or 1.6.x, found ${pi.version}`);
+    assert.equal(pi.supported, true, `tests need pi ${SUPPORTED_PI_RANGE}, found ${pi.version}`);
     if (process.env.HOSTKIT_TEST_PI_VERSION) assert.equal(pi.version, process.env.HOSTKIT_TEST_PI_VERSION);
     const byDir = await locatePi({ piPath: pi.packageDir });
     const byCli = await locatePi({ piPath: pi.cliEntry });

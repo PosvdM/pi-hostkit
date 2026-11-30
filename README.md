@@ -15,7 +15,7 @@ pi-hostkit 封装托管 [pi](https://www.npmjs.com/package/@earendil-works/pi-co
 
 | 模块 | 主要接口 | 内容 |
 | --- | --- | --- |
-| 定位 pi | `locatePi` | 按 `piPath`、官方安装目录、全局 npm 目录的顺序找到 pi，检查版本 |
+| 定位 pi | `locatePi`、`checkPiRules` | 按 `piPath`、官方安装目录、全局 npm 目录的顺序找到 pi，检查版本；当场比对 pi 的参数和路径规则与 hostkit 是否一致 |
 | RPC 传输 | `StdioRpcTransport` | pi RPC 的 JSONL 传输：只按 LF 分帧、按 `id` 关联响应、超时、扩展 UI 请求 |
 | 受管进程 | `spawnManaged`、`stopByIdentity`、`isSameProcess` | 经启动门闩拉起 pi、记录进程身份（PID + 创建时间）、停止 pi 及其后代进程 |
 | 锁 | `acquireInstanceLock`、`acquireSessionWriterLock` | 单实例锁；跨 pi-pane 和 pi-agora 的会话写锁及遗留写者的恢复 |
@@ -29,7 +29,7 @@ pi-hostkit 封装托管 [pi](https://www.npmjs.com/package/@earendil-works/pi-co
 
 - Windows、macOS、Linux。CI 测试的是 x64 的 Linux、Windows 和 Apple 芯片的 macOS；预编译模块覆盖 linux x64/arm64、darwin arm64/x64、win32 x64/arm64。
 - Node.js 24 及以上。
-- pi 1.5.x 和 1.6.x（`>=1.5.0 <1.7.0`，不含预发布版本）。
+- pi 1.5.0 及以上的正式版（`>=1.5.0`），没有版本上限；预发布版本不支持。hostkit 在 CI 上测过的版本列在 [`pi-tested.json`](pi-tested.json)，没测过的版本也可以使用，见 [docs/design.md](docs/design.md#pi-版本)。
 - Linux 上使用 cgroup 模式需要 cgroup v2 和当前用户的 systemd 实例（`systemd-run --user --scope` 可用）；不满足时自动使用快照模式。
 
 ## 安装
@@ -63,6 +63,7 @@ npm install ../pi-hostkit
 ```js
 import {
   acquireSessionWriterLock,
+  checkPiRules,
   currentProcessIdentity,
   isSessionWriterLock,
   isSameProcess,
@@ -70,7 +71,12 @@ import {
 } from "pi-hostkit";
 
 const pi = await locatePi({ piPath: config.piPath });
-if (!pi.supported) throw new Error(`不支持的 pi 版本：${pi.version}`);
+if (!pi.supported) throw new Error(`不支持的 pi 版本：${pi.version}（${pi.unsupportedReason}）`);
+// 宿主自己的已测名单里没有这个版本时，核对 pi 的参数和路径规则与 hostkit 是否一致
+if (!isTestedByHost(pi.version)) {
+  const rules = await checkPiRules(pi);
+  if (!rules.ok) console.warn(`pi ${pi.version} 未测过，规则核对未通过（${rules.reason}）`);
+}
 
 const host = { app: "pi-pane", identity: currentProcessIdentity(instanceId) };
 const lock = await acquireSessionWriterLock(sessionFile, host);
@@ -119,7 +125,7 @@ await lock.release(); // 再次核对 pi 已退出；核对或写记录失败时
 ```sh
 npm install      # 依赖、原生模块、dist/
 npm run build    # 只重新编译 TypeScript
-npm test         # 需要通过官方脚本或全局 npm 安装 pi 1.5.x 或 1.6.x，或用 PI_PACKAGE 指向 pi 的包目录
+npm test         # 需要通过官方脚本或全局 npm 安装 pi 1.5.0 及以上的正式版，或用 PI_PACKAGE 指向 pi 的包目录
 ```
 
 源码结构、原生模块的构建、测试的环境变量和 CI 见 [docs/development.md](docs/development.md)。
