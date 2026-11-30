@@ -17,6 +17,12 @@ on:
 
 permissions: {}
 
+# 显式指定 bash 时，GitHub 用 `bash -eo pipefail` 运行脚本：管道中任何一步失败都算失败，不被后面的命令掩盖。
+# （不指定时是 `bash -e`，没有 pipefail。）
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: pi-latest-${{ github.ref }}
   cancel-in-progress: false
@@ -86,10 +92,11 @@ jobs:
       - run: |
           title="已测 pi ${LINE}：将 ${VERSION} 加入已测名单"
           # 分支名由目标分支和版本决定，同一目标分支、同一版本只有一个 PR 分支。按分支而不是按标题判断 PR 是否已开。
-          # --head 只按分支名匹配，不区分来源仓库；只认来自本仓库的 PR，fork 里同名分支开的 PR 不算。
+          # 用 REST API 的 head=<所有者>:<分支> 在服务端只查本仓库这个分支开的 PR；fork 里同名分支开的 PR
+          # 不在结果中，再多也挤不掉本仓库的 PR。
           branch="pi-tested/${BASE}/${VERSION}"
-          existing=$(gh pr list --base "$BASE" --head "$branch" --state open --json number,isCrossRepository \
-            --jq '[.[] | select(.isCrossRepository == false)][0].number // empty')
+          existing=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f base="$BASE" -f head="$GITHUB_REPOSITORY_OWNER:$branch" \
+            --jq '[.[] | select(.head.repo.full_name == env.GITHUB_REPOSITORY)][0].number // empty')
           if [ -n "$existing" ]; then
             echo "已有从 $branch 开到 $BASE 的 PR #$existing，不重复开。"
           elif git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
@@ -121,9 +128,21 @@ jobs:
           # GITHUB_TOKEN 开的 PR 不会自动运行 CI。分支当前的提交还没有手动触发过 CI 时触发一次；上次触发失败的，
           # 重跑本任务即可补上。按提交判断，分支上旧提交的 CI 不算。
           head=$(git ls-remote --exit-code origin "refs/heads/$branch" | cut -f1)
+          if [ -z "$head" ]; then
+            echo "::error::读不到分支 $branch 的提交"
+            exit 1
+          fi
           dispatched=$(gh run list --workflow ci.yml --branch "$branch" --commit "$head" --event workflow_dispatch --limit 1 --json databaseId --jq length)
           if [ "$dispatched" = 0 ]; then
-            gh workflow run ci.yml --ref "$branch"
+            # return_run_details：接口返回这次运行的编号，用来核对它测的是不是刚才读到的提交。
+            run_id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/dispatches" \
+              -f ref="$branch" -F return_run_details=true --jq .workflow_run_id)
+            run_sha=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq .head_sha)
+            echo "已在分支 $branch 上触发 CI：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${run_id}（提交 ${run_sha}）"
+            if [ "$run_sha" != "$head" ]; then
+              # 读取提交之后分支被更新了：这次运行测的是分支上更新的提交，不是上面判断过的 $head。
+              echo "::warning::分支 $branch 在触发 CI 前从 $head 更新到了 $run_sha，CI 测的是后者；新提交可能已有一次手动触发的 CI。"
+            fi
           else
             echo "分支 $branch 的提交 $head 已手动触发过 CI，不重复触发。"
           fi
