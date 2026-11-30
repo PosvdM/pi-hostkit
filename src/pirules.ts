@@ -7,19 +7,13 @@ import type { PiInstall } from "./locate.js";
 
 /**
  * `checkPiRules` 的结果。`mismatch`：pi 的规则与 hostkit 照搬的规则至少有一处不一致；
- * `unverifiable`：pi 的私有模块找不到、导出或返回值的形状变了、加载出错，或比对用的子进程
- * 没有给出结果，无法比对。`details` 是给人看的说明，不要按内容做判断。
+ * `unverifiable`：pi 的模块或工具工厂找不到、导出或返回值的形状变了、加载或执行出错，或比对用的
+ * 子进程没有给出结果，无法比对。`details` 是给人看的说明，不要按内容做判断。
  */
 export type PiRulesCheck = { ok: true } | { ok: false; reason: "mismatch" | "unverifiable"; details: string[] };
 
 /** 子进程写回结果用的文件描述符（stdin、stdout、stderr 之后的第一条管道）。 */
 export const PIRULES_RESULT_FD = 3;
-
-/**
- * 运行比对子进程时给 Node 的参数。子进程按 Node 的规则解析 pi 工具文件里的模块说明符，要用
- * `import.meta.resolve` 的 parent 参数，这个参数目前要靠该选项启用。
- */
-export const PIRULES_CHILD_EXEC_ARGV: readonly string[] = ["--experimental-import-meta-resolve"];
 
 /** 比对用的子进程最长运行时间。 */
 export const PIRULES_TIMEOUT_MS = 60_000;
@@ -80,7 +74,7 @@ export function runPiRulesChild(install: PiInstall, timeoutMs = PIRULES_TIMEOUT_
     const nonce = randomBytes(16).toString("hex");
     let child: ChildProcess;
     try {
-      child = spawn(process.execPath, [...PIRULES_CHILD_EXEC_ARGV, childPath, install.packageDir, install.version, String(timeoutMs)], {
+      child = spawn(process.execPath, [childPath, install.packageDir, install.version, String(timeoutMs)], {
         stdio: ["pipe", "ignore", "pipe", "pipe"],
         windowsHide: true,
       });
@@ -138,8 +132,9 @@ const cache = new Map<string, Promise<PiRulesCheck>>();
 
 /**
  * 当场比对这个 pi 的参数解析（含 1.7.0 起的 `--agent-dir` 预解析）、文件类内置工具的路径规则与
- * hostkit 照搬的实现是否一致。比对在一个新的 Node 子进程（`process.execPath`）里进行，pi 的模块
- * 不加载进本进程；子进程会在系统临时目录下建、删几个文件。
+ * hostkit 照搬的实现是否一致：参数用 pi 的私有模块做差分，工具在沙箱目录里实际执行。比对在一个
+ * 新的 Node 子进程（`process.execPath`）里进行，pi 的模块不加载进本进程；子进程在系统临时目录下建一个
+ * 沙箱目录，结束前删除，不联网、不创建子进程。
  *
  * 结果按 pi 包目录和版本缓存在本进程内；子进程本身失败（超时、启动失败、异常退出、输出认不出）
  * 得到的 `unverifiable` 不缓存，下次调用重新比对。不会 reject。只能发现差分向量覆盖到的差异。

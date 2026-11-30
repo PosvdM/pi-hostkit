@@ -2,7 +2,8 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 // 差分向量：hostkit 照搬的 pi 规则（参数解析、工具路径）与 pi 自己的实现逐项比对时用的输入。
-// test/piargs.test.mjs、test/paths.test.mjs 和运行时的 checkPiRules（src/pirules.ts）共用这一份。
+// 运行时的 checkPiRules（src/pirules.ts）用参数解析的向量和工具行为核对的向量；工具路径函数的
+// 差分向量（toolPathInputs 等）只在测试里与 pi 的私有函数比对（test/pirules-paths.test.mjs）。
 // 修改 src/piargs.ts 或 src/paths.ts 的规则时，在这里补上能区分新旧规则的输入。
 
 /** `parsePiArgs` 与 pi 解析结果逐项比较的字段。 */
@@ -88,7 +89,10 @@ function agentDirVectors(abs: string): string[][] {
   ];
 }
 
-/** 工具路径参数（`resolveToolPath` 对照 pi `resolveToCwd`）。`root` 是一个存在的绝对目录。 */
+/**
+ * 工具路径参数（`resolveToolPath` 对照 pi `resolveToCwd`，只在测试里做函数级比对）。`root` 是一个
+ * 存在的绝对目录。其中 UNC 和盘符形式的路径指向 `root` 之外，行为核对不执行它们，见 `toolBehaviorInputs`。
+ */
 export function toolPathInputs(root: string): string[] {
   return [
     "a.txt",
@@ -132,3 +136,72 @@ export const READ_PATH_VECTORS = {
 
 /** `normalizeWindowsShellPath` 的输入。 */
 export const WINDOWS_SHELL_PATH_VECTORS = ["/c/x", "/C", "/mnt/d/a/b", "/cygdrive/z/q", "/usr/bin", "//unc/x", "/c\\x", "c:/x", "/cc/x"] as const;
+
+/**
+ * 工具行为核对的沙箱布局。`root` 是一个新建的空目录（真实路径），全部输入解析后都落在它下面：
+ * 工作目录 `work` 和它的子目录 `sub`（`../` 最多退到 `root`），家目录 `home`（比对子进程把 HOME、
+ * USERPROFILE 设为它，`~` 落在这里），读文件路径变体所在的 `read`，pi 的 agent 目录 `agent`
+ * （PI_CODING_AGENT_DIR）。
+ */
+export function behaviorSandbox(root: string) {
+  const work = path.join(root, "w");
+  return {
+    root,
+    work,
+    sub: path.join(work, "sub"),
+    read: path.join(work, "read"),
+    home: path.join(root, "home"),
+    agent: path.join(root, "agent"),
+  };
+}
+
+/** 创建工具时用的工作目录：`work`、`sub` 和 `~`（即沙箱的 `home`）。 */
+export function toolBehaviorCwds(root: string): string[] {
+  const box = behaviorSandbox(root);
+  return [box.work, box.sub, "~"];
+}
+
+/**
+ * 工具行为核对的路径输入，与 `toolPathInputs` 对应，但都指向沙箱 `root` 之内：绝对路径和
+ * `file:` URL 用 `root` 下的文件构造；`platform` 为 win32 且 `root` 有盘符时，再用 `root` 自己的
+ * Git Bash、WSL、Cygwin 形式构造盘符路径。UNC 路径（会访问网络），以及非 Windows 平台上的
+ * `/c/…`、`/mnt/d/…`、`/cygdrive/e/…`（位于根目录下，不在沙箱里）不在其中，只由测试里的函数级
+ * 比对覆盖。
+ */
+export function toolBehaviorInputs(root: string, platform: NodeJS.Platform = process.platform): string[] {
+  const inputs = [
+    ".",
+    "a.txt",
+    "./dir/b.txt",
+    "../up.txt",
+    "dir/../c.txt",
+    "@a.txt",
+    "@@a.txt",
+    "~",
+    "~/notes.md",
+    "@~/notes.md",
+    "a\u00A0b.txt",
+    "a\u2003b\u3000c.txt",
+    "a\u202Fb.txt",
+    " leading-space.txt",
+    pathToFileURL(path.join(root, "via-url.txt")).href,
+    path.join(root, "abs.txt"),
+    `@${path.join(root, "at-abs.txt")}`,
+    "~\\win.txt",
+  ];
+  const drive = /^([A-Za-z]):\\(.*)$/.exec(root);
+  if (platform === "win32" && drive) {
+    const letter = drive[1]!.toLowerCase();
+    const rest = drive[2]!.replaceAll("\\", "/");
+    inputs.push(
+      `/${letter}/${rest}/drive-a.txt`,
+      `/${letter.toUpperCase()}/${rest}/drive-b.txt`,
+      `/mnt/${letter}/${rest}/drive-c.txt`,
+      `/cygdrive/${letter}/${rest}/drive-d.txt`,
+    );
+  }
+  return inputs;
+}
+
+/** 只给 `write` 用的输入：目标和它的父目录都还不存在。 */
+export const WRITE_NEW_INPUTS = ["fresh/new.txt", "~/fresh/new.txt"] as const;

@@ -12,7 +12,7 @@ import {
 } from "../dist/paths.js";
 import { isWin, tempDir } from "./helpers.mjs";
 
-// 与所装 pi 路径规则的差分比对在 test/pirules.test.mjs（checkPiRules），向量在 src/pirules-vectors.ts。
+// 与所装 pi 私有路径函数的差分比对在 test/pirules-paths.test.mjs，向量在 src/pirules-vectors.ts；工具的行为核对在 test/pirules.test.mjs（checkPiRules）。
 
 let root;
 let cleanup;
