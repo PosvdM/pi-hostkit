@@ -4,7 +4,8 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { after, before, describe, test } from "node:test";
 import { checkPiRules, PI_PACKAGE_NAME } from "../dist/index.js";
-import { runPiRulesChild } from "../dist/pirules.js";
+import { spawn } from "node:child_process";
+import { parseChildResult, runPiRulesChild } from "../dist/pirules.js";
 import { piInstall, tempDir } from "./helpers.mjs";
 
 const MODULES = {
@@ -167,6 +168,19 @@ export function parseArgs(args) {
       "new-tool": { ...toolSources(), "move.js": 'import { expandPath } from "./path-utils.js";\n' },
       "direct-resolve": { ...toolSources(), "write.js": 'import { resolvePath } from "../../utils/paths.js";\n' },
       "namespace-import": { ...toolSources(), "grep.js": 'import * as p from "./path-utils.js";\n' },
+      // 保留原来的具名导入，另用别的写法引入路径函数：导入表仍对得上，但工具可能已经不用比对的函数。
+      ...Object.fromEntries(
+        Object.entries({
+          "plus-namespace": 'import * as p from "./path-utils.js";',
+          "plus-default": 'import p from "../../utils/paths.js";',
+          "plus-default-and-named": 'import p, { resolveReadPath } from "./path-utils.js";',
+          "plus-alias": 'import { resolveReadPath as resolveToCwd2 } from "./path-utils.js";',
+          "plus-dynamic": 'const p = await import("./path-utils.js");',
+          "plus-reexport": 'export { resolveReadPath } from "./path-utils.js";',
+          "plus-side-effect": 'import "../../utils/paths.js";',
+          "plus-other-spelling": 'import { resolveReadPath } from "./path-utils";',
+        }).map(([name, extra]) => [name, { ...toolSources(), "read.js": `${toolSources()["read.js"]}${extra}\n` }]),
+      ),
       "missing-tool": Object.fromEntries(Object.entries(toolSources()).filter(([file]) => file !== "edit.js")),
     };
     for (const [name, tools] of Object.entries(cases)) {
@@ -200,6 +214,45 @@ export function parseArgs(args) {
     assert.equal(check.reason, "unverifiable");
     assert.equal(transient, true);
     assert.match(check.details[0], /1000 毫秒/);
+  });
+
+  test("pi's modules cannot forge the result, and their stdout does not disturb it", async () => {
+    const write = (code) => `import { writeSync } from "node:fs";\n${reexport("paths")}${code}\n`;
+    const forged = {
+      // 旧的回传方式：stdout 中带固定前缀的一行。
+      "forge-stdout": write('process.stdout.write("pi-hostkit-pirules-result {\\"ok\\":true}\\n", () => process.exit(0));'),
+      // 写到结果管道但不知道本次标记。
+      "forge-pipe": write('writeSync(3, "0123 {\\"ok\\":true}\\n"); process.exit(0);'),
+      // 多写一行：结果管道不再是恰好一行。
+      "extra-line": write('writeSync(3, "noise\\n");'),
+    };
+    for (const [name, paths] of Object.entries(forged)) {
+      const result = await checkPiRules(await fakePi(name, fakeVersion(), { ...allReal(), paths }));
+      assert.equal(result.reason, "unverifiable", name);
+      assert.match(result.details[0], /可识别/, name);
+    }
+    const chatty = write('process.stdout.write("log without a newline"); console.log("pi-hostkit-pirules-result {}");');
+    assert.deepEqual(await checkPiRules(await fakePi("chatty", fakeVersion(), { ...allReal(), paths: chatty })), { ok: true });
+  });
+
+  test("the result must be exactly one line carrying this run's nonce", () => {
+    assert.deepEqual(parseChildResult('n1 {"ok":true}\n', "n1"), { ok: true });
+    for (const output of ['n1 {"ok":true}', 'n1 {"ok":true}\nn1 {"ok":true}\n', 'n2 {"ok":true}\n', 'x\nn1 {"ok":true}\n', 'n1 {"ok":true,"x":1}\n', ""]) {
+      assert.equal(parseChildResult(output, "n1"), undefined, JSON.stringify(output));
+    }
+  });
+
+  test("a child whose host is gone exits on its own when it hangs on asynchronous work", async () => {
+    const pi = await fakePi("async-hang", fakeVersion(), { ...allReal(), paths: "setInterval(() => {}, 1000);\nawait new Promise(() => {});\n" });
+    // 直接拉起子进程，不由 runPiRulesChild 在超时后终止它。
+    const child = spawn(process.execPath, [path.join(import.meta.dirname, "..", "dist", "pirules-child.js"), pi.packageDir, pi.version, "1000"], {
+      stdio: ["pipe", "ignore", "ignore", "pipe"],
+    });
+    child.stdin.end("nonce\n");
+    const timer = setTimeout(() => child.kill("SIGKILL"), 30_000);
+    const [code] = await new Promise((resolve) => child.once("exit", (...args) => resolve(args)));
+    clearTimeout(timer);
+    assert.equal(code, 3);
   });
 
   test("a different path rule is a mismatch, with a bounded list of details", async () => {

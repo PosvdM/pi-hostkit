@@ -1,5 +1,7 @@
-import { execFile } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import path from "node:path";
+import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import type { PiInstall } from "./locate.js";
 
@@ -10,14 +12,16 @@ import type { PiInstall } from "./locate.js";
  */
 export type PiRulesCheck = { ok: true } | { ok: false; reason: "mismatch" | "unverifiable"; details: string[] };
 
-/** 子进程 stdout 中结果行的前缀，后接 `PiRulesCheck` 的 JSON。 */
-export const PIRULES_RESULT_PREFIX = "pi-hostkit-pirules-result ";
+/** 子进程写回结果用的文件描述符（stdin、stdout、stderr 之后的第一条管道）。 */
+export const PIRULES_RESULT_FD = 3;
 
 /** 比对用的子进程最长运行时间。 */
 export const PIRULES_TIMEOUT_MS = 60_000;
 
 const childPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "pirules-child.js");
 const MAX_STDERR_CHARS = 2_000;
+/** 结果管道的内容上限，超过时认不出结果。正常的结果最多二十几条说明，远小于这个值。 */
+const MAX_RESULT_BYTES = 1024 * 1024;
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -45,43 +49,82 @@ function unverifiable(detail: string): ChildResult {
 }
 
 /**
+ * 解析子进程从结果管道写回的内容：必须恰好是一行，以本次的一次性标记 `nonce` 加一个空格开头，
+ * 后接 `PiRulesCheck` 的 JSON。其他内容都返回 undefined。
+ */
+export function parseChildResult(output: string, nonce: string): PiRulesCheck | undefined {
+  const lines = output.split("\n");
+  if (lines.length !== 2 || lines[1] !== "" || !lines[0]!.startsWith(`${nonce} `)) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(lines[0]!.slice(nonce.length + 1));
+    return isCheck(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * 用 `process.execPath` 运行 `pirules-child.js` 比对 `install`，每次都是新的 Node 进程和模块缓存。
- * 超时、启动失败、退出码不为 0、输出中没有可识别的结果行时，返回 `unverifiable`。不会 reject。
+ * 一次性标记经 stdin 交给子进程，结果经文件描述符 `PIRULES_RESULT_FD` 的管道传回；子进程的 stdout
+ * 丢弃。超时（随后强制终止子进程）、启动失败、退出码不为 0、结果管道的内容不是恰好一行带本次标记的
+ * 结果时，返回 `unverifiable`。不会 reject。
  */
 export function runPiRulesChild(install: PiInstall, timeoutMs = PIRULES_TIMEOUT_MS): Promise<ChildResult> {
   return new Promise((resolve) => {
+    const nonce = randomBytes(16).toString("hex");
+    let child: ChildProcess;
     try {
-      execFile(
-        process.execPath,
-        [childPath, install.packageDir, install.version],
-        { timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024, windowsHide: true, encoding: "utf8" },
-        (error, stdout, stderr) => {
-          const stderrTail = String(stderr).trim().slice(-MAX_STDERR_CHARS);
-          if (error) {
-            const reason = (error as { killed?: boolean }).killed ? `超过 ${timeoutMs} 毫秒没有结束` : describe(error);
-            resolve(unverifiable(`比对 pi 规则的子进程失败：${reason}${stderrTail ? `；stderr：${stderrTail}` : ""}`));
-            return;
-          }
-          const line = String(stdout)
-            .split(/\r?\n/)
-            .filter((l) => l.startsWith(PIRULES_RESULT_PREFIX))
-            .at(-1);
-          let parsed: unknown;
-          try {
-            parsed = line === undefined ? undefined : JSON.parse(line.slice(PIRULES_RESULT_PREFIX.length));
-          } catch {
-            parsed = undefined;
-          }
-          if (!isCheck(parsed)) {
-            resolve(unverifiable(`比对 pi 规则的子进程没有给出可识别的结果${stderrTail ? `；stderr：${stderrTail}` : ""}`));
-            return;
-          }
-          resolve({ check: parsed, transient: false });
-        },
-      );
+      child = spawn(process.execPath, [childPath, install.packageDir, install.version, String(timeoutMs)], {
+        stdio: ["pipe", "ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
     } catch (error) {
       resolve(unverifiable(`无法启动比对 pi 规则的子进程：${describe(error)}`));
+      return;
     }
+    let stderr = "";
+    const result: Buffer[] = [];
+    let resultBytes = 0;
+    let settled = false;
+    const finish = (value: ChildResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const withStderr = (text: string) => {
+      const tail = stderr.trim().slice(-MAX_STDERR_CHARS);
+      return tail ? `${text}；stderr：${tail}` : text;
+    };
+    // 超时后不等子进程的管道关闭：它的后代可能还持有这些管道。
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      child.stdin?.destroy();
+      child.stderr?.destroy();
+      (child.stdio[3] as Readable | null)?.destroy();
+      finish(unverifiable(withStderr(`比对 pi 规则的子进程失败：超过 ${timeoutMs} 毫秒没有结束`)));
+    }, timeoutMs);
+    child.on("error", (error) => finish(unverifiable(withStderr(`比对 pi 规则的子进程失败：${describe(error)}`))));
+    child.stdin!.on("error", () => {});
+    child.stdin!.end(`${nonce}\n`);
+    child.stderr!.setEncoding("utf8");
+    child.stderr!.on("data", (chunk: string) => {
+      stderr = (stderr + chunk).slice(-MAX_STDERR_CHARS * 2);
+    });
+    const pipe = child.stdio[3] as Readable;
+    pipe.on("data", (chunk: Buffer) => {
+      resultBytes += chunk.length;
+      if (resultBytes <= MAX_RESULT_BYTES) result.push(chunk);
+    });
+    pipe.on("error", () => {});
+    child.on("close", (code, signal) => {
+      if (code !== 0) {
+        finish(unverifiable(withStderr(`比对 pi 规则的子进程失败：${signal ? `被信号 ${signal} 终止` : `退出码 ${code}`}`)));
+        return;
+      }
+      const check = resultBytes <= MAX_RESULT_BYTES ? parseChildResult(Buffer.concat(result).toString("utf8"), nonce) : undefined;
+      finish(check ? { check, transient: false } : unverifiable(withStderr("比对 pi 规则的子进程没有给出可识别的结果")));
+    });
   });
 }
 

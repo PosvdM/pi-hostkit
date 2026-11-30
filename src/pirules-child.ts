@@ -1,18 +1,24 @@
 // checkPiRules（src/pirules.ts）拉起的子进程：在一个干净的 Node 进程里加载所装 pi 的私有模块，
-// 用差分向量比对 pi 与 hostkit 的规则，把结果写成 stdout 的一行，然后退出。
-// 用法：node pirules-child.js <pi 包目录> <pi 版本>
+// 用差分向量比对 pi 与 hostkit 的规则，然后退出。
+// 用法：node pirules-child.js <pi 包目录> <pi 版本> <超时毫秒数>
+//
+// 结果的回传：父进程把一次性标记写进 stdin 后关闭 stdin。子进程在加载 pi 的模块之前读出标记，
+// 比对完把 `<标记> <PiRulesCheck 的 JSON>` 一行写到文件描述符 PIRULES_RESULT_FD（一条单独的管道，
+// 不用 stdout），父进程只认恰好一行、以本次标记开头的结果。pi 的模块写 stdout 不影响结果；
+// 它们读不到已经消费掉的 stdin，也就无法冒充结果。
 //
 // 放在子进程里，是因为 pi 的模块在加载时会改动宿主进程的全局状态（例如经 Undici 替换全局 HTTP
 // dispatcher），比对时 `applyAgentDirArg` 会写 `process.env`；而且 Node 按文件 URL 缓存模块，
 // pi 在同一目录原地升级后，同一进程再加载拿到的仍是旧模块。
 
+import { writeSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { normalizeWindowsShellPath, resolveReadToolPath, resolveToolPath } from "./paths.js";
 import { parsePiArgs, type PiArgRules } from "./piargs.js";
-import { PIRULES_RESULT_PREFIX, type PiRulesCheck } from "./pirules.js";
+import { PIRULES_RESULT_FD, type PiRulesCheck } from "./pirules.js";
 import {
   PI_ARGS_FIELDS,
   READ_PATH_VECTORS,
@@ -108,18 +114,34 @@ async function loadPiRuleModules(packageDir: string, rules: PiArgRules): Promise
   return modules;
 }
 
-/** `source` 中从 `PATH_MODULES` 具名导入的名字，形如 `./path-utils.js: a, b`；不是具名导入时抛 `Unverifiable`。 */
+/** 行首的具名导入语句 `import { a, b } from "<模块>"`，花括号内可以换行。 */
+const NAMED_IMPORT = /^[ \t]*import\s*\{([^}]*)\}\s*from\s*(["'])([^"'\n]*)\2[ \t]*;?/gm;
+const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
+/** 文本中提到路径模块的地方。去掉能识别的具名导入后仍有这样的文本，就说明有别的引用写法。 */
+const PATH_MODULE_MENTION = /path-utils|utils\/paths/;
+
+/**
+ * `source` 中从 `PATH_MODULES` 具名导入的名字，形如 `./path-utils.js: a, b`。
+ * 只认行首、不带别名的具名导入。去掉这些语句后，文本中仍提到 `path-utils` 或 `utils/paths`
+ * （命名空间导入、默认导入、带别名的导入、动态 `import()`、重导出、换了写法的模块路径，
+ * 甚至注释）时抛 `Unverifiable`：这些写法引入的函数不在比对之列。
+ */
 function pathImports(file: string, source: string): string[] {
-  const out: string[] = [];
-  for (const from of PATH_MODULES) {
-    const quoted = `["']${from.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}["']`;
-    if (!new RegExp(quoted).test(source)) continue;
-    const named = [...source.matchAll(new RegExp(`import\\s*\\{([^}]*)\\}\\s*from\\s*${quoted}`, "g"))];
-    if (named.length === 0) throw new Unverifiable(`${TOOLS_DIR}/${file} 引用 ${from} 的写法不认识`);
-    const names = named.flatMap((m) => m[1]!.split(",").map((n) => n.trim()).filter(Boolean));
-    out.push(`${from}: ${[...new Set(names)].sort().join(", ")}`);
+  const names = new Map<string, Set<string>>();
+  const rest = source.replace(NAMED_IMPORT, (statement, list: string, _quote: string, from: string) => {
+    if (!PATH_MODULES.includes(from)) return statement;
+    const entries = list.split(",").map((n) => n.trim()).filter(Boolean);
+    // 带别名或认不出的条目保留原文，由下面的检查报出。
+    if (entries.length === 0 || !entries.every((n) => IDENTIFIER.test(n))) return statement;
+    const set = names.get(from) ?? new Set<string>();
+    for (const n of entries) set.add(n);
+    names.set(from, set);
+    return "";
+  });
+  if (PATH_MODULE_MENTION.test(rest)) {
+    throw new Unverifiable(`${TOOLS_DIR}/${file} 以具名导入以外的写法引用了路径模块（命名空间、默认、别名、动态 import()、重导出等）`);
   }
-  return out;
+  return PATH_MODULES.filter((from) => names.has(from)).map((from) => `${from}: ${[...names.get(from)!].sort().join(", ")}`);
 }
 
 /** 核对文件类内置工具实际调用的路径函数仍是 `TOOL_PATH_IMPORTS` 所列的，不一致时抛 `Unverifiable`。 */
@@ -313,10 +335,25 @@ async function runCheck(packageDir: string, version: string): Promise<PiRulesChe
   }
 }
 
-const [packageDir, version] = process.argv.slice(2);
-const result: PiRulesCheck =
-  packageDir === undefined || version === undefined
-    ? { ok: false, reason: "unverifiable", details: ["用法：pirules-child.js <pi 包目录> <pi 版本>"] }
-    : await runCheck(packageDir, version).catch((error): PiRulesCheck => ({ ok: false, reason: "unverifiable", details: [describe(error)] }));
+/** 读完 stdin（父进程写入的一次性标记）。必须在加载 pi 的模块之前完成。 */
+async function readNonce(): Promise<string> {
+  let data = "";
+  process.stdin.setEncoding("utf8");
+  for await (const chunk of process.stdin) data += chunk;
+  return data.trim();
+}
+
+const nonce = await readNonce();
+const [packageDir, version, timeout] = process.argv.slice(2);
+const timeoutMs = Number(timeout);
+if (!nonce || packageDir === undefined || version === undefined || !(timeoutMs > 0)) {
+  console.error("用法：pirules-child.js <pi 包目录> <pi 版本> <超时毫秒数>，stdin 为一次性标记");
+  process.exit(2);
+}
+// 父进程被强制结束后不会再来终止本进程：比对卡在异步操作上时自己退出。卡在同步死循环里时
+// 这个定时器不会触发，见 docs/design.md 的“pi 版本”。
+setTimeout(() => process.exit(3), timeoutMs).unref();
+const result = await runCheck(packageDir, version).catch((error): PiRulesCheck => ({ ok: false, reason: "unverifiable", details: [describe(error)] }));
+writeSync(PIRULES_RESULT_FD, `${nonce} ${JSON.stringify(result)}\n`);
 // pi 的模块可能留下定时器或句柄，写完结果就退出，不等事件循环清空。
-process.stdout.write(`${PIRULES_RESULT_PREFIX}${JSON.stringify(result)}\n`, () => process.exit(0));
+process.exit(0);
