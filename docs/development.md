@@ -16,6 +16,7 @@
 | `src/locate.ts` | `locatePi`、最低 pi 版本（`MIN_PI_VERSION`）和版本是否受支持的判断 |
 | `src/pirules.ts` | `checkPiRules`：拉起比对子进程、解析它的结果、按 pi 包目录和版本缓存 |
 | `src/pirules-child.ts` | 比对子进程：加载所给 pi 的私有模块，用差分向量比对参数解析和路径规则，核对文件类工具用的路径函数 |
+| `src/pirules-imports.ts` | 比对子进程用：以 acorn 解析工具文件，按 Node 的规则解析其中每个模块引用，找出从路径模块具名导入的名字 |
 | `src/pirules-vectors.ts` | 差分向量，`checkPiRules` 和测试共用 |
 | `pi-tested.json` | hostkit 的已测名单，只供 CI 使用，见 [design.md](design.md#pi-版本) |
 | `scripts/pi-tested.mjs` | 读写已测名单：输出 CI 矩阵、判断某个版本的次版本线是否已在名单中、把版本加进名单 |
@@ -89,7 +90,7 @@ npm test
 | `test/cgroup-faults.test.mjs` | cgroup 旧内核退回、逐 PID 信号与查询错误、部分/最终列举失败、已知身份及未知哨兵、独立 pi 保底 |
 | `test/windows-mutex.test.mjs` | Windows mutex 的 owner、DACL、跨进程互斥、真实异主对象拒绝；CI 不允许异主测试跳过 |
 | `test/piargs.test.mjs` | pi 参数解析，含 `--agent-dir` 预解析 |
-| `test/pirules.test.mjs` | `checkPiRules`：与所装 pi 的差分比对、缓存、原地升级、不影响宿主进程，以及用假 pi 包构造的 `mismatch` 和 `unverifiable`（含子进程崩溃、超时和冒充结果） |
+| `test/pirules.test.mjs` | `checkPiRules`：与所装 pi 的差分比对、缓存、原地升级、不影响宿主进程，以及用假 pi 包构造的 `mismatch` 和 `unverifiable`（含子进程崩溃、超时和冒充结果）；工具文件中路径模块的各种引用写法 |
 | `test/pi-tested.test.mjs` | 已测名单的格式、CI 矩阵和加入新版本 |
 | `test/gate.test.mjs` | 启动门闩本身：用 `test/fixtures/marker-entry.mjs` 代替 pi 的入口，检查拒绝放行时入口没有加载、放行后入口拿到的参数和下一行输入 |
 | `test/paths.test.mjs` | 真实路径、比较键和 `--session` 路径；与所装 pi 的差分比对在 `test/pirules.test.mjs` |

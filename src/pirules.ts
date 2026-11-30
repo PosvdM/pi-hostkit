@@ -15,6 +15,12 @@ export type PiRulesCheck = { ok: true } | { ok: false; reason: "mismatch" | "unv
 /** 子进程写回结果用的文件描述符（stdin、stdout、stderr 之后的第一条管道）。 */
 export const PIRULES_RESULT_FD = 3;
 
+/**
+ * 运行比对子进程时给 Node 的参数。子进程按 Node 的规则解析 pi 工具文件里的模块说明符，要用
+ * `import.meta.resolve` 的 parent 参数，这个参数目前要靠该选项启用。
+ */
+export const PIRULES_CHILD_EXEC_ARGV: readonly string[] = ["--experimental-import-meta-resolve"];
+
 /** 比对用的子进程最长运行时间。 */
 export const PIRULES_TIMEOUT_MS = 60_000;
 
@@ -74,7 +80,7 @@ export function runPiRulesChild(install: PiInstall, timeoutMs = PIRULES_TIMEOUT_
     const nonce = randomBytes(16).toString("hex");
     let child: ChildProcess;
     try {
-      child = spawn(process.execPath, [childPath, install.packageDir, install.version, String(timeoutMs)], {
+      child = spawn(process.execPath, [...PIRULES_CHILD_EXEC_ARGV, childPath, install.packageDir, install.version, String(timeoutMs)], {
         stdio: ["pipe", "ignore", "pipe", "pipe"],
         windowsHide: true,
       });

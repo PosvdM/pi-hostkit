@@ -12,12 +12,13 @@
 // pi 在同一目录原地升级后，同一进程再加载拿到的仍是旧模块。
 
 import { writeSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { normalizeWindowsShellPath, resolveReadToolPath, resolveToolPath } from "./paths.js";
 import { parsePiArgs, type PiArgRules } from "./piargs.js";
+import { pathModuleImports, Unverifiable } from "./pirules-imports.js";
 import { PIRULES_RESULT_FD, type PiRulesCheck } from "./pirules.js";
 import {
   PI_ARGS_FIELDS,
@@ -65,9 +66,11 @@ const TOOL_PATH_IMPORTS: Readonly<Record<string, string>> = {
   "write.js": "./path-utils.js: resolveToCwd",
 };
 const TOOL_PATH_IMPORTS_IGNORED = new Set(["path-utils.js", "render-utils.js"]);
-const PATH_MODULES = ["./path-utils.js", "../../utils/paths.js"];
-
-class Unverifiable extends Error {}
+/** 路径模块。`label` 是从 `dist/core/tools/` 下的文件引用它的写法，只用于结果和说明。 */
+const PATH_MODULES = [
+  { label: "./path-utils.js", file: PATH_UTILS_JS },
+  { label: "../../utils/paths.js", file: PATHS_JS },
+];
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -114,56 +117,14 @@ async function loadPiRuleModules(packageDir: string, rules: PiArgRules): Promise
   return modules;
 }
 
-/** 行首的具名导入语句 `import { a, b } from "<模块>"`，花括号内可以换行。 */
-const NAMED_IMPORT = /^[ \t]*import\s*\{([^}]*)\}\s*from\s*(["'])([^"'\n]*)\2[ \t]*;?/gm;
-const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
-/** 文本中提到路径模块的地方。去掉能识别的具名导入后仍有这样的文本，就说明有别的引用写法。 */
-const PATH_MODULE_MENTION = /path-utils|utils\/paths/;
-
-/**
- * `source` 中从 `PATH_MODULES` 具名导入的名字，形如 `./path-utils.js: a, b`。
- * 只认行首、不带别名的具名导入。去掉这些语句后，文本中仍提到 `path-utils` 或 `utils/paths`
- * （命名空间导入、默认导入、带别名的导入、动态 `import()`、重导出、换了写法的模块路径，
- * 甚至注释）时抛 `Unverifiable`：这些写法引入的函数不在比对之列。
- */
-function pathImports(file: string, source: string): string[] {
-  const names = new Map<string, Set<string>>();
-  const rest = source.replace(NAMED_IMPORT, (statement, list: string, _quote: string, from: string) => {
-    if (!PATH_MODULES.includes(from)) return statement;
-    const entries = list.split(",").map((n) => n.trim()).filter(Boolean);
-    // 带别名或认不出的条目保留原文，由下面的检查报出。
-    if (entries.length === 0 || !entries.every((n) => IDENTIFIER.test(n))) return statement;
-    const set = names.get(from) ?? new Set<string>();
-    for (const n of entries) set.add(n);
-    names.set(from, set);
-    return "";
-  });
-  if (PATH_MODULE_MENTION.test(rest)) {
-    throw new Unverifiable(`${TOOLS_DIR}/${file} 以具名导入以外的写法引用了路径模块（命名空间、默认、别名、动态 import()、重导出等）`);
-  }
-  return PATH_MODULES.filter((from) => names.has(from)).map((from) => `${from}: ${[...names.get(from)!].sort().join(", ")}`);
-}
-
 /** 核对文件类内置工具实际调用的路径函数仍是 `TOOL_PATH_IMPORTS` 所列的，不一致时抛 `Unverifiable`。 */
 async function checkToolPathImports(packageDir: string): Promise<void> {
-  const dir = path.join(packageDir, ...TOOLS_DIR.split("/"));
-  let files: string[];
-  try {
-    files = (await readdir(dir)).filter((f) => f.endsWith(".js") && !TOOL_PATH_IMPORTS_IGNORED.has(f));
-  } catch (error) {
-    throw new Unverifiable(`无法列出 pi 的 ${TOOLS_DIR}：${describe(error)}`);
-  }
-  const actual: Record<string, string> = {};
-  for (const file of files.sort()) {
-    let source: string;
-    try {
-      source = await readFile(path.join(dir, file), "utf8");
-    } catch (error) {
-      throw new Unverifiable(`无法读取 pi 的 ${TOOLS_DIR}/${file}：${describe(error)}`);
-    }
-    const imports = pathImports(file, source);
-    if (imports.length) actual[file] = imports.join("; ");
-  }
+  const actual = await pathModuleImports(
+    path.join(packageDir, ...TOOLS_DIR.split("/")),
+    TOOLS_DIR,
+    PATH_MODULES.map((m) => ({ label: m.label, file: path.join(packageDir, ...m.file.split("/")) })),
+    TOOL_PATH_IMPORTS_IGNORED,
+  );
   const problems: string[] = [];
   for (const file of new Set([...Object.keys(TOOL_PATH_IMPORTS), ...Object.keys(actual)])) {
     if (actual[file] !== TOOL_PATH_IMPORTS[file]) {
@@ -309,8 +270,9 @@ async function runCheck(packageDir: string, version: string): Promise<PiRulesChe
   const rules = argRulesFor(version);
   let pi: PiRuleModules;
   try {
-    pi = await loadPiRuleModules(packageDir, rules);
+    // 先核对导入：此时 pi 的模块还没有加载，不会影响模块解析。
     await checkToolPathImports(packageDir);
+    pi = await loadPiRuleModules(packageDir, rules);
   } catch (error) {
     return { ok: false, reason: "unverifiable", details: [describe(error)] };
   }
