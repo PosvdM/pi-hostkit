@@ -62,13 +62,17 @@ export function argsVectors(sessionFile: string): string[][] {
     ["--mode", "rpc", "@notes.md", "--session", abs],
     ["--mode", "rpc", "--session", abs, "--", "@a", "b"],
     ["--mode", "rpc", "--session-id", "x", "--session", abs],
-    // --agent-dir：pi 1.7.0 起在 parseArgs 之前取走它和它后面的一个参数。
+    // --agent-dir：pi 1.7.0 起在 parseArgs 之前取走它和它后面的一个参数；更早的版本把它当作未知选项。
     ...agentDirVectors(abs),
   ];
 }
 
 function agentDirVectors(abs: string): string[][] {
+  const other = path.join(path.dirname(abs), "b.jsonl");
   return [
+    // 两套规则下 --session 不同：1.7 起 --agent-dir 取走第二个 --session，更早的版本用第二个会话。
+    ["--mode", "rpc", "--session", abs, "--agent-dir", "--session", other],
+    ["--mode", "rpc", "--agent-dir", "-c", "--session", abs],
     ["--mode", "rpc", "--agent-dir", "/x", "--session", abs],
     ["--mode", "rpc", "--agent-dir", "--session", abs],
     ["--mode", "rpc", "--agent-dir", "@x", "--session", abs],
@@ -82,11 +86,6 @@ function agentDirVectors(abs: string): string[][] {
     ["--mode", "rpc", "--session", abs, "--", "--agent-dir"],
     ["--mode", "rpc", "--agent-dir", "--", "--session", abs],
   ];
-}
-
-/** 含 `--agent-dir` 的输入。pi 1.5.x、1.6.x 没有这一步预解析，比对时跳过这些输入。 */
-export function usesAgentDir(args: readonly string[]): boolean {
-  return args.includes("--agent-dir");
 }
 
 /** 工具路径参数（`resolveToolPath` 对照 pi `resolveToCwd`）。`root` 是一个存在的绝对目录。 */
@@ -120,7 +119,7 @@ export function toolPathCwds(root: string): string[] {
   return [root, path.join(root, "sub"), "~"];
 }
 
-/** 读文件路径：先在同一目录下创建 `files`，再用 `inputs` 比对 `resolveReadToolPath` 和 pi `resolveReadPath`。 */
+/** 读文件路径：先在同一目录下创建 `files`，再用 `inputs` 比对 `resolveReadToolPath` 和 pi `resolveReadPathAsync`（内置 `read` 工具用的就是它）。 */
 export const READ_PATH_VECTORS = {
   files: [
     "Screenshot 2026-01-01 at 10.00.00\u202FAM.png",

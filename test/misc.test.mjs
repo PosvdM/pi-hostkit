@@ -93,10 +93,36 @@ describe("locatePi", () => {
   test("version range is >=1.5.0 with no upper bound and no prereleases", () => {
     assert.equal(MIN_PI_VERSION, "1.5.0");
     assert.equal(SUPPORTED_PI_RANGE, ">=1.5.0");
-    for (const v of ["1.5.0", "1.5.12", "1.6.9", "1.7.0", "1.10.0", "2.0.0", "10.0.0"]) assert.equal(isSupportedPiVersion(v), true, v);
-    for (const v of ["0.99.9", "1.4.9", "1.4.99", "1.5.0-rc.1", "1.7.0-beta.1", "1.4.0-rc.1", "1.7", "1.7.0+build", "v1.7.0", ""]) {
+    for (const v of ["1.5.0", "1.5.12", "1.6.9", "1.7.0", "1.10.0", "2.0.0", "10.0.0", "1.7.0+build", "1.7.0+build.5-x"]) {
+      assert.equal(isSupportedPiVersion(v), true, v);
+    }
+    for (const v of ["0.99.9", "1.4.9", "1.4.99", "1.5.0-rc.1", "1.7.0-beta.1", "1.4.0-rc.1", "1.7", "v1.7.0", "", "1.7.0-rc..1"]) {
       assert.equal(isSupportedPiVersion(v), false, v);
     }
+  });
+
+  test("unsupported versions carry a reason; malformed SemVer is unparseable", async () => {
+    const { piUnsupportedReason } = await import("../dist/locate.js");
+    const reasons = {
+      "1.7.0": undefined,
+      "1.7.0+build": undefined,
+      "1.4.9+build": "too-old",
+      "1.4.0-rc.1": "too-old",
+      "1.7.0-rc.1": "prerelease",
+      "1.7.0-rc.1+build": "prerelease",
+      "1.7.0-0.x-y": "prerelease",
+      "1.7.0-rc..1": "unparseable",
+      "1.7.0-rc.": "unparseable",
+      "1.7.0-": "unparseable",
+      "1.7.0-01": "unparseable",
+      "1.7.0+": "unparseable",
+      "1.7.0+a..b": "unparseable",
+      "01.7.0": "unparseable",
+      "1.07.0": "unparseable",
+      "1.7.0.1": "unparseable",
+      " 1.7.0": "unparseable",
+    };
+    for (const [v, reason] of Object.entries(reasons)) assert.equal(piUnsupportedReason(v), reason, v);
   });
 
   test("piPath accepts the package directory or cli.js", async () => {

@@ -39,12 +39,21 @@ function hostkitError(code: string, message: string): Error {
 
 const MIN_VERSION_PARTS = MIN_PI_VERSION.split(".").map(Number);
 
+// SemVer 2.0.0 的版本号：数字部分不带前导零；预发布标识和构建元数据都是点分隔的非空标识，
+// 预发布标识中的纯数字标识也不带前导零。
+const NUMERIC = "0|[1-9]\\d*";
+const PRERELEASE_ID = `(?:${NUMERIC}|\\d*[A-Za-z-][0-9A-Za-z-]*)`;
+const BUILD_ID = "[0-9A-Za-z-]+";
+const SEMVER = new RegExp(
+  `^(${NUMERIC})\\.(${NUMERIC})\\.(${NUMERIC})(?:-(${PRERELEASE_ID}(?:\\.${PRERELEASE_ID})*))?(?:\\+${BUILD_ID}(?:\\.${BUILD_ID})*)?$`,
+);
+
 /**
- * 版本不受支持的原因，受支持时返回 undefined。只认 `x.y.z` 和 `x.y.z-<预发布标识>` 两种写法，
- * 其他写法（含构建元数据）都算解析不了。核心版本低于最低版本时报 `too-old`，优先于 `prerelease`。
+ * 版本不受支持的原因，受支持时返回 undefined。按 SemVer 2.0.0 解析，不合语法的都算解析不了；
+ * 构建元数据（`+…`）不影响判断。核心版本低于最低版本时报 `too-old`，优先于 `prerelease`。
  */
 export function piUnsupportedReason(version: string): PiUnsupportedReason | undefined {
-  const match = /^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?$/.exec(version);
+  const match = SEMVER.exec(version);
   if (!match) return "unparseable";
   const v = match.slice(1, 4).map(Number);
   for (let i = 0; i < 3; i++) {

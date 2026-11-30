@@ -7,7 +7,7 @@ import { isMainThread } from "node:worker_threads";
 import { assertLocalFilesystem } from "./localfs.js";
 import { nativeFn } from "./native.js";
 import { comparisonKey, realPathOrPending } from "./paths.js";
-import { hasOnlyExplicitSession, rpcSessionFile } from "./piargs.js";
+import { PI_ARG_RULES, hasOnlyExplicitSession, rpcSessionFile } from "./piargs.js";
 import {
   isSameProcess,
   scopePopulated,
@@ -337,7 +337,10 @@ type Candidates = { found: ProcessIdentity[]; uncertain: boolean; failure?: Proc
  *
  * The command line is `<node> <gate.js> <cli.js> <pi arguments…>`; the pi
  * arguments are interpreted with pi's own rules (`parsePiArgs`), so a
- * `--session` after `--`, or one that pi ignores, does not count. A
+ * `--session` after `--`, or one that pi ignores, does not count. The pi
+ * version of that process is unknown (the package may have been upgraded in
+ * place since), so it is a candidate when the file matches under any of
+ * `PI_ARG_RULES` (pi 1.5/1.6 and pi 1.7 read `--agent-dir` differently). A
  * `--session` whose meaning depends on that process (relative, `~`, Windows
  * path without a drive) cannot be resolved here and makes the search uncertain. A loaded pi sets `process.title`, which
  * overwrites its command line on macOS and Linux, so it is usually not found
@@ -379,19 +382,20 @@ function findWritersByCommandLine(canonical: string): Candidates {
       continue;
     }
     if (gate < 0) continue;
-    const target = rpcSessionFile(args.slice(gate + 2));
-    if (target.uncertain) {
-      uncertain = true;
-      continue;
-    }
-    if (!target.file) continue;
-    try {
-      if (sameFile(target.file, key)) {
-        found.push({ pid: row.pid, startTime: row.startTime, runId: "unknown", instanceId: "unknown" });
+    const piArgs = args.slice(gate + 2);
+    const targets = PI_ARG_RULES.map((rules) => rpcSessionFile(piArgs, rules));
+    let unknown = targets.some((target) => target.uncertain);
+    let match = false;
+    for (const file of new Set(targets.flatMap((target) => (target.file ? [target.file] : [])))) {
+      try {
+        if (sameFile(file, key)) match = true;
+      } catch {
+        unknown = true;
       }
-    } catch {
-      uncertain = true;
     }
+    // 任一套规则下是这个会话的写者就是候选；否则有无法判断的规则时不能排除它。
+    if (match) found.push({ pid: row.pid, startTime: row.startTime, runId: "unknown", instanceId: "unknown" });
+    else if (unknown) uncertain = true;
   }
   return { found, uncertain, ...(failure ? { failure } : {}) };
 }
@@ -399,22 +403,28 @@ function findWritersByCommandLine(canonical: string): Candidates {
 /**
  * pi started with `argv` (`[cliEntry, ...pi arguments]`) must open exactly
  * this lock's file as its RPC session, by pi's own argument rules, and nothing
- * may make it pick another session. The `--session` value must be an absolute
+ * may make it pick another session. This must hold under every one of
+ * `PI_ARG_RULES`: the version of the pi that `cliEntry` loads is not checked
+ * here, and arguments such as `--agent-dir --session …` mean different
+ * sessions to pi 1.5/1.6 and pi 1.7. The `--session` value must be an absolute
  * path that does not depend on pi's environment or working directory (no `~`,
  * no relative path, on Windows a drive letter or UNC path).
  */
 function assertSessionArg(argv: string[], canonical: string): void {
   const piArgs = argv.slice(1);
-  const target = rpcSessionFile(piArgs);
   let ok = false;
   try {
-    ok = !!target.file && hasOnlyExplicitSession(piArgs) && sameFile(target.file, comparisonKey(canonical));
+    const key = comparisonKey(canonical);
+    ok = PI_ARG_RULES.every((rules) => {
+      const target = rpcSessionFile(piArgs, rules);
+      return !!target.file && hasOnlyExplicitSession(piArgs, rules) && sameFile(target.file, key);
+    });
   } catch {
     ok = false;
   }
   if (!ok) {
     throw Object.assign(
-      new Error(`spawnWriter argv must start pi in RPC mode with --session ${canonical} and no other session option`),
+      new Error(`spawnWriter argv must start pi in RPC mode with --session ${canonical} and no other session option, for every supported pi version`),
       { code: "EINVAL" },
     );
   }

@@ -5,8 +5,9 @@ import { fileURLToPath } from "node:url";
 
 // 路径规则照搬 pi 的 dist/utils/paths.js（normalizePath、resolvePath、
 // normalizeWindowsShellPath）和 dist/core/tools/path-utils.js（resolveToCwd、
-// resolveReadPath），这里检查过的路径就是 pi 实际打开的文件。这两个文件在 pi 1.5.0
-// 到 1.7.0 中相同。src/pirules.ts 的差分向量与所装 pi 逐项比对。
+// resolveReadPathAsync），这里检查过的路径就是 pi 实际打开的文件。内置 read 工具用
+// resolveReadPathAsync，write、edit、find、grep、ls 用 resolveToCwd。这两个文件在 pi 1.5.0
+// 到 1.7.0 中相同。checkPiRules（src/pirules-child.ts）用差分向量与所装 pi 逐项比对。
 
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 const NARROW_NO_BREAK_SPACE = "\u202F";
@@ -85,7 +86,7 @@ function exists(filePath: string): boolean {
   }
 }
 
-/** pi's `resolveReadPath`: the first existing variant among macOS screenshot, NFD and curly-quote spellings. */
+/** pi's `resolveReadPathAsync` (used by the built-in `read` tool): the first existing variant among macOS screenshot, NFD and curly-quote spellings. */
 export function resolveReadToolPath(input: string, cwd: string): string {
   const resolved = resolveToolPath(input, cwd);
   if (exists(resolved)) return resolved;

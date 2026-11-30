@@ -106,9 +106,11 @@ export interface PiInstall {
 
 | 原因 | 条件 |
 | --- | --- |
-| `unparseable` | 不是 `x.y.z` 或 `x.y.z-<预发布标识>`，包括带构建元数据（`+…`）的写法 |
+| `unparseable` | 不符合 SemVer 2.0.0 的语法，例如 `1.7`、`v1.7.0`、数字带前导零、预发布标识或构建元数据中有空段（`1.7.0-rc..1`、`1.7.0+`） |
 | `too-old` | 核心版本低于 `MIN_PI_VERSION`（1.5.0）；带预发布标识时也报这个原因 |
 | `prerelease` | 不低于 1.5.0 的预发布版本，如 `1.7.0-rc.1` |
+
+构建元数据（`+…`）不影响判断：`1.7.0+build` 与 `1.7.0` 相同。
 
 其余版本都受支持，没有上限。受支持的版本再分“已测过”和“未测过”：
 
@@ -123,11 +125,13 @@ export type PiRulesCheck =
   | { ok: false; reason: "mismatch" | "unverifiable"; details: string[] };
 ```
 
-- **比对内容**：用 `src/pirules-vectors.ts` 的差分向量，在宿主进程内加载这个 pi 的私有模块并逐项比较。参数解析：`dist/cli/agent-dir-arg.js` 的 `applyAgentDirArg` 加 `dist/cli/args.js` 的 `parseArgs`，对照 `parsePiArgs`（见“pi 参数规则”）。工具路径：`dist/core/tools/path-utils.js` 的 `resolveToCwd`、`resolveReadPath` 和 `dist/utils/paths.js` 的 `normalizeWindowsShellPath`，对照“路径规范化”中的同名规则。读文件路径的比对要在系统临时目录下建一个目录和几个文件，结束后删除。`applyAgentDirArg` 会设置 `PI_CODING_AGENT_DIR`，每次调用后都撤销它对 `process.env` 的修改。
-- **结果**：全部一致为 `ok`；有不一致为 `mismatch`，`details` 列出前 20 处。私有模块找不到、加载出错、导出的不是函数、返回值形状不认识、临时目录建不了，都是 `unverifiable`。函数不会 reject。`details` 只供显示，不要按内容做判断。
-- **版本差异**：`agent-dir-arg.js` 从 pi 1.7.0 起才有。版本低于 1.7.0 时允许没有这个模块，并跳过含 `--agent-dir` 的向量；1.7.0 起（包括版本号解析不了时）缺少它就是 `unverifiable`。
-- **缓存**：结果按 pi 包目录和版本缓存在当前进程内，同一个 pi 只比对一次。本机（Windows）首次比对约 0.1 秒。
-- **局限**：只能发现向量覆盖到的差异。pi 在 `main` 里新增的、不在上述模块中的参数预处理（类似 1.7.0 新增 `--agent-dir` 那样另建模块），以及不经过这几个函数的路径处理，都发现不了；这类变化靠定时 CI 跟踪和人工核对。
+- **子进程**：比对在 `process.execPath` 运行的子进程 `dist/pirules-child.js` 中进行，结果作为 stdout 中带固定前缀的一行 JSON 传回。pi 的模块不加载进宿主进程，原因有三：pi 1.5.0 到 1.7.0 的参数模块在加载时经 Undici 替换全局 HTTP dispatcher；比对时 `applyAgentDirArg` 会写 `process.env`；Node 按文件 URL 缓存模块，pi 在同一目录原地升级后，同一进程再加载拿到的仍是旧模块。子进程超过 60 秒没有结束（随后被强制终止）、启动失败、退出码不为 0、输出中没有可识别的结果行时，返回 `unverifiable`。
+- **比对内容**：用 `src/pirules-vectors.ts` 的差分向量逐项比较。参数解析：版本不低于 1.7.0（或解析不了）时用 `dist/cli/agent-dir-arg.js` 的 `applyAgentDirArg` 加 `dist/cli/args.js` 的 `parseArgs`，对照 `parsePiArgs` 的 `"1.7"` 规则；更早的版本只用 `parseArgs`，对照 `"1.5"` 规则（见“pi 参数规则”）。`parseArgs` 的诊断只认 `{ type: "error" | "warning", message: string }`，其他形状为 `unverifiable`。工具路径：`dist/core/tools/path-utils.js` 的 `resolveToCwd`、`resolveReadPathAsync` 和 `dist/utils/paths.js` 的 `normalizeWindowsShellPath`，对照“路径规范化”中的同名规则。读文件路径的比对要在系统临时目录下建一个目录和几个文件，结束后删除。
+- **工具用的路径函数**：比对的路径函数只有在内置工具确实调用它们时才代表 pi 的行为。pi 1.5.0 到 1.7.0 中，`read` 用 `resolveReadPathAsync`，`write`、`edit`（含 `edit-diff.js`）、`find`、`grep`、`ls` 用 `resolveToCwd`，`find`、`ls` 另用 `pathExists` 判断存在与否。`checkPiRules` 读取 `dist/core/tools/` 下各文件（`path-utils.js` 和只用于显示的 `render-utils.js` 除外）从 `./path-utils.js` 和 `../../utils/paths.js` 具名导入的名字，与这张表逐文件比较；有出入（工具改用别的函数、新增导入路径函数的工具、不是具名导入的写法）为 `unverifiable`。表在 `src/pirules-child.ts` 的 `TOOL_PATH_IMPORTS`。
+- **结果**：全部一致为 `ok`；有不一致为 `mismatch`，`details` 列出前 20 处。私有模块找不到、加载出错、导出的不是函数、返回值形状不认识、工具用的路径函数有出入、临时目录建不了、子进程没有给出结果，都是 `unverifiable`。函数不会 reject。`details` 只供显示，不要按内容做判断。
+- **版本差异**：`agent-dir-arg.js` 从 pi 1.7.0 起才有。版本低于 1.7.0 时不加载这个模块，含 `--agent-dir` 的向量按未知选项比对；1.7.0 起（包括版本号解析不了时）缺少它就是 `unverifiable`。
+- **缓存**：结果按 pi 包目录和版本缓存在当前进程内，同一个 pi 只比对一次；子进程本身失败得到的 `unverifiable` 不缓存，下次调用重新比对。本机（Windows）一次比对约 0.2 秒，大部分是子进程启动和加载 pi 模块的时间。
+- **局限**：只能发现向量覆盖到的差异。pi 在 `main` 里新增的、不在上述模块中的参数预处理（类似 1.7.0 新增 `--agent-dir` 那样另建模块），以及工具在调用路径函数之前或之后另做的路径处理，都发现不了；这类变化靠定时 CI 跟踪和人工核对。运行中的 pi 加载的是 `dist/bundle/` 下打包后的代码，比对的是同一次构建产出的 `dist/cli/`、`dist/core/`、`dist/utils/` 模块。
 
 ## RPC 传输
 
@@ -505,9 +509,14 @@ pi 在打开已有会话文件时就可能改写它：文件为空时写入会�
 
 #### pi 参数规则
 
-判断“pi 实际打开哪个会话文件”时，不能只在参数里找字符串：`--` 之后的参数都是消息，`--session=…` 和 `--mode=rpc` 在 pi 1.5.0 里只是未知选项，很多选项会吃掉下一个参数。`src/piargs.ts` 按 pi `main` 的顺序处理参数：先照搬 pi 1.7.0 的 `applyAgentDirArg`（`dist/cli/agent-dir-arg.js`），取走 `--` 之前每个 `--agent-dir` 和紧随其后的一个参数，不管那个参数是否以 `-` 或 `@` 开头，缺值或值为空字符串时按 pi 报错退出处理；再对剩下的参数照搬 pi 1.5.0 `parseArgs`（`dist/cli/args.js`）的规则，包括 `--tools` 的写法检查（`getToolListError`）；最后按 `main` 和 `createSessionManager`（`dist/main.js`）在打开会话之前的退出条件判断。pi 以 `--session` 的路径为会话文件，需要同时满足：没有解析错误；不是 `--version`、`--export`；RPC 模式；RPC 模式下没有 `@file` 参数；没有 `--fork`；`--session-id` 不与 `--session` 同时出现；没有 `--no-session`、`--help`、`--list-models`；`--session` 的值像路径（含 `/` 或 `\`，或以 `.jsonl` 结尾；否则 pi 把它当会话 id）。`checkPiRules` 用差分向量把这套规则与所装 pi 逐项比对，见“pi 版本”。
+判断“pi 实际打开哪个会话文件”时，不能只在参数里找字符串：`--` 之后的参数都是消息，`--session=…` 和 `--mode=rpc` 在 pi 1.5.0 里只是未知选项，很多选项会吃掉下一个参数。`src/piargs.ts` 按 pi `main` 的顺序处理参数，分两套规则（`PiArgRules`）：`"1.7"` 规则先照搬 pi 1.7.0 的 `applyAgentDirArg`（`dist/cli/agent-dir-arg.js`），取走 `--` 之前每个 `--agent-dir` 和紧随其后的一个参数，不管那个参数是否以 `-` 或 `@` 开头，缺值或值为空字符串时按 pi 报错退出处理；`"1.5"` 规则（pi 1.5.x、1.6.x）没有这一步。两套规则都再对剩下的参数照搬 pi 1.5.0 `parseArgs`（`dist/cli/args.js`）的规则，包括 `--tools` 的写法检查（`getToolListError`）；最后按 `main` 和 `createSessionManager`（`dist/main.js`）在打开会话之前的退出条件判断。pi 以 `--session` 的路径为会话文件，需要同时满足：没有解析错误；不是 `--version`、`--export`；RPC 模式；RPC 模式下没有 `@file` 参数；没有 `--fork`；`--session-id` 不与 `--session` 同时出现；没有 `--no-session`、`--help`、`--list-models`；`--session` 的值像路径（含 `/` 或 `\`，或以 `.jsonl` 结尾；否则 pi 把它当会话 id）。`checkPiRules` 用差分向量把这套规则与所装 pi 逐项比对，见“pi 版本”。
 
-pi 1.5.x 和 1.6.x 没有 `--agent-dir` 预解析，把它当作未知选项。对这两个版本线，含 `--agent-dir` 的参数在 hostkit 里的结果可能与 pi 不同：hostkit 判为没有会话文件时，`spawnWriter` 拒绝启动；判为有会话文件而 pi 实际不打开它或直接退出时，只是多持有一把锁。同一版本的 hostkit 下，两种情况都不会让未持锁的 pi 写会话文件。pane 和 agora 不传 `--agent-dir`。
+pi 1.5.x 和 1.6.x 把 `--agent-dir` 当作未知选项，它只在下一个参数不以 `-` 或 `@` 开头时取走那个参数。同一组参数在两套规则下可能指向不同的会话：例如 `--session A --agent-dir --session B`，pi 1.7 把第二个 `--session` 当作 `--agent-dir` 的值，打开 A；pi 1.5、1.6 打开 B。从命令行判断会话文件时不知道 pi 的版本（`cliEntry` 所在的包可能已原地升级），所以结论要对两套规则都成立：
+
+- `spawnWriter`：两套规则下都必须打开这把锁的会话文件、都没有另选会话的选项，否则抛出 `EINVAL`。
+- 恢复时按命令行查找写者：任一套规则下是这个会话文件的写者，就是候选；否则任一套规则下无法判断，就算无法判断。
+
+pane 和 agora 不传 `--agent-dir`。
 - 同一把锁一次只能有一个经 `spawnWriter` 拉起、仍在运行的写者；前一个退出之前再次调用抛出 `EHOSTKIT_LOCK_STATE`。
 
 第 4 步只在宿主在“拉起 pi”和“写入 `writer`”之间退出时出现。配合启动门闩，这个窗口里的 pi 还停在 gate，宿主退出后 gate 读到 stdin 结束而自行退出，不会加载 pi。下一个持锁方查找时，gate 进程通常已经退出，结果是 `failed`，需要用户确认后以 `assumeNoWriter` 继续；仍停在 gate 的进程按命令行能找到并停止。pi 加载后会设置 `process.title`，在 macOS 和 Linux 上这会覆盖进程的命令行，所以第 4 步实际只能找到仍停在 gate 的进程；不按协议放行、又没有记录的 pi 找不到，结果仍是 `failed`（fail closed）。只认 pi-hostkit 的 gate 并精确比较 `--session`，是为了不停止无关的进程：例如恢复 `a.jsonl` 时，打开 `a.jsonl.bak` 的进程，或参数里碰巧带有这个路径的其他程序。
@@ -549,7 +558,7 @@ export function checkPrivate(path: string): Promise<{ ok: boolean; problem?: str
 export function canonicalPath(input: string, cwd: string, mode: "read" | "write"): Promise<string>;
 export function canonicalPathSync(input: string, cwd: string, mode: "read" | "write"): string;
 export function resolveToolPath(input: string, cwd: string): string;      // pi 的 resolveToCwd，不访问文件系统
-export function resolveReadToolPath(input: string, cwd: string): string;  // pi 的 resolveReadPath
+export function resolveReadToolPath(input: string, cwd: string): string;  // pi 的 resolveReadPathAsync（read 工具用）
 export function normalizeWindowsShellPath(filePath: string): string;      // /c/...、/mnt/c/... → C:\...
 export function realPathOrPending(target: string): string;
 export function comparisonKey(canonical: string): string;
@@ -562,7 +571,7 @@ export function isAncestorOf(dir: string, target: string): boolean;  // dir 是 
 `canonicalPath` 的步骤：
 
 1. **与 pi 解析工具路径的规则一致**，确保校验的是 pi 实际会打开的文件（`resolveToolPath`）：把 Unicode 空格（`U+00A0`、`U+2000–U+200A`、`U+202F`、`U+205F`、`U+3000`）换成普通空格，去掉开头的一个 `@`；Windows 上把 Git Bash、MSYS、Cygwin、WSL 形式的盘符路径（`/c/...`、`/mnt/c/...`、`/cygdrive/c/...`）转成 `C:\...`；展开 `~`；`file://` URL 转路径；再相对 `cwd` 解析（依据：`dist/utils/paths.js` 的 `normalizePath`、`resolvePath`，`dist/core/tools/path-utils.js` 的 `resolveToCwd`）。
-2. `mode = "read"` 时还按 pi 的 `resolveReadPath` 依次尝试 macOS 截图名的窄不换行空格变体、NFD 变体、弯引号变体及 NFD 加弯引号变体，取第一个存在的文件（`resolveReadToolPath`，依据：`dist/core/tools/path-utils.js`）。
+2. `mode = "read"` 时还按 pi 的 `resolveReadPathAsync`（`read` 工具调用的函数，与同步的 `resolveReadPath` 规则相同）依次尝试 macOS 截图名的窄不换行空格变体、NFD 变体、弯引号变体及 NFD 加弯引号变体，取第一个存在的文件（`resolveReadToolPath`，依据：`dist/core/tools/path-utils.js`）。
 3. **真实路径**（`realPathOrPending`）：`fs.realpathSync.native` 解析符号链接和 Windows junction。目标不存在时（如 `write` 新文件），对最深的已存在祖先取真实路径，再拼上其余部分。悬空的符号链接被跟随到它指向的位置，即写入实际创建文件的位置；超过 40 层链接时抛出 `ELOOP`。首次真实路径查询报 `ENOENT` 后，若 `lstat` 发现目标已经存在且不是符号链接，则再执行一次真实路径查询，以处理并发创建；该次查询失败时原样传播其错误，不合成 `ENOTDIR`，也不无限重试。比较路径前两方都必须是真实路径（macOS 上同一个临时目录可能表现为 `/private/var` 或 `/var`）。
 4. **比较键**（`comparisonKey`）：
    - Windows：分隔符统一为 `\`，去掉 `\\?\` 前缀（`\\?\UNC\` 转为 `\\`），折叠大小写（与 pi 的 `getPathComparisonKey` 一致，忽略 NTFS 按目录开启的大小写敏感）。
@@ -575,7 +584,7 @@ macOS 的探测只使用 JavaScript 的 `stat`、`readdir`、`lstat`：定位最
 
 pi 1.5.0 的 `dist/utils/paths.js#getPathComparisonKey` 只在 Windows 折叠大小写，在 macOS 保留拼写；工具路径解析和读文件变体仍按 pi 的实际规则执行。hostkit 的 macOS NFC/大小写比较用于锁和访问范围校验，是额外的平台约束；因此明确拒绝大小写敏感卷，而不声称 pi 本身不支持这种卷。
 
-pi 的这些函数位于内部模块，不在包的公开导出里，所以 pi-hostkit 自行实现同样的规则。`checkPiRules` 直接导入所装 pi 的内部模块逐项比对，见“pi 版本”。
+pi 的这些函数位于内部模块，不在包的公开导出里，所以 pi-hostkit 自行实现同样的规则。`checkPiRules` 在子进程中导入所装 pi 的内部模块逐项比对，见“pi 版本”。
 
 ## 平台差异汇总
 
@@ -599,7 +608,7 @@ pi 的这些函数位于内部模块，不在包的公开导出里，所以 pi-h
 CI（`.github/workflows/ci.yml`）在 ubuntu-latest（cgroup 模式和快照模式各一次）、macos-latest、windows-latest 上，分别用已测名单 `pi-tested.json` 中最旧和最新的 pi 版本运行全部测试；定时任务每天再用 npm 上的最新正式版运行一次。测试用本地假 provider（`test/fixtures/fake-provider.ts`）驱动真实的 pi 进程，不联网。覆盖：
 
 - **锁**：单实例锁在同一进程内重复获取被拒、持有进程被强杀后由操作系统释放；会话写锁的获取、记录、占用结果和释放；`recoverPreviousWriter` 之前 `update` 被拒；恢复与释放并发时按调用顺序执行、释放后不能再拉起写者；`spawnWriter` 按 pi 的参数规则校验（`--` 之后的 `--session`、`--session=…`、带 `--continue` 都被拒）并限制同时一个写者。
-- **pi 参数规则**：`checkPiRules` 把 `parsePiArgs` 与所装 pi 的 `applyAgentDirArg`（1.7.0 起）和 `parseArgs` 差分比对，覆盖 `--agent-dir` 的各种写法、`--`、取值选项吃掉下一个参数、未知选项、`-p`、`--list-models`、`--tools` 写法错误、`@file` 等情况；依赖 pi 环境的路径（相对、`~`、Windows 无盘符）判为无法判断，`spawnWriter` 拒绝它们。
+- **pi 参数规则**：`checkPiRules` 把 `parsePiArgs` 与所装 pi 的 `applyAgentDirArg`（1.7.0 起）和 `parseArgs` 差分比对，覆盖 `--agent-dir` 的各种写法（1.7.0 之前按未知选项比对）、`--`、取值选项吃掉下一个参数、未知选项、`-p`、`--list-models`、`--tools` 写法错误、`@file` 等情况；依赖 pi 环境的路径（相对、`~`、Windows 无盘符）判为无法判断，`spawnWriter` 拒绝它们。两套规则下指向不同会话的参数，`spawnWriter` 拒绝；恢复时只要有一套规则指向本会话，就找到并停止该 gate。
 - **跨宿主恢复**：宿主进程用 `spawnWriter` 拉起 pi 后被强杀，另一个宿主取锁并停止遗留写者（用例以 pi-pane 为前者、pi-agora 为后者；`app` 字段只是标签，两个方向走同一代码路径）。Windows 上 pi 随 Job 终止，结果为 `none` 或 `stopped`（Job 结束可能略晚于 mutex 被释放）。
 - **fail closed**：部分进程表仍清理可读的候选写者，之后汇总枚举和停止错误；宿主在 pi 停在 gate 时被杀，gate 自行退出，下一个持锁方得到 `failed`，`assumeNoWriter` 后为 `none`；仍停在 gate 的未记录进程按命令行找到并停止；打开 `<会话>.bak` 的 gate、`--session <会话>` 出现在 `--` 之后（只是消息）的 gate、`--session` 为相对路径的 gate 都不被停止，结果为 `failed`；不按协议放行的未记录 pi 无法排除时返回 `failed`；记录不是合法 JSON 或内容不完整时返回 `failed` 且记录不变。
 - **启动门闩**：小于放行行的发送限额在 spawn 前被拒；从不读取 stdin 的真实子进程验证发送队列限额与停止。用已存在的空会话文件验证放行前 pi 没有加载（pi 加载后立即写入会话头），放行前 RPC 发送被拒；直接测试 gate：stdin 结束、内容不符、超长无换行时以退出码 75 退出且不加载入口，放行行与第一条 RPC 在同一次写入中到达时入口拿到完整的参数和下一行，CRLF 放行行被接受；停在 gate 的进程被 `stop` 时以退出码 75 退出（POSIX；Windows 上可能先被 Job 终止）。
@@ -608,7 +617,7 @@ CI（`.github/workflows/ci.yml`）在 ubuntu-latest（cgroup 模式和快照模�
 - **Linux cgroup**：CI 开启用户 systemd 实例并要求 cgroup 可用；另建 `Delegate=yes` scope 的两个真实子 cgroup，验证整棵子树清理及局部查询故障时独立子树仍清理；另一轮以 `containment: "snapshot"` 覆盖快照模式。内部故障测试覆盖旧内核逐 PID 的 EPERM、身份和成员资格查询失败、部分子树及最终列举错误、已知身份与未知 scope 同时保留、人口和目录查询不明、pi 保底及 PID 复用。真实 user scope 中注入验证 I/O 失败，确认 `stop()` 解析为带 scope 哨兵的报告且可重复读取。
 - **密钥权限**：`ensurePrivateDir` 创建与收紧、`writePrivateFile` 排他且私有、父目录不私密时拒绝写入、Windows 上带私密 DACL 创建文件、`checkPrivate` 报告过宽的权限；macOS 上扩展 ACL 被报告并被 `ensurePrivateDir` 清除。
 - **本地磁盘**：系统临时目录被判为本地，不存在的路径按最深的已存在祖先检查。隔离注入覆盖远程挂载边界、目标/祖先查询失败、原生卷查询失败、根目录缺失及悬空链接的实际写入位置。Linux auto CI 使用本机 SSH 服务经 SSHFS 建立真实远程挂载，验证拒绝挂载内的新路径，并以不可遍历目录验证查询失败不能借用本地祖先的结论。
-- **规则核对**：`checkPiRules` 对所装 pi 返回 `ok` 且不改变 `process.env`；按包目录和版本缓存。用转导出真实模块的假 pi 包验证：1.7.0 起缺少 `agent-dir-arg.js` 为 `unverifiable`，1.7.0 之前可以没有；不做 `--agent-dir` 预解析、路径规则不同时为 `mismatch`，`details` 有条数上限；模块缺失、导出缺失、加载抛错、返回值形状不认识时为 `unverifiable`。
+- **规则核对**：`checkPiRules` 对所装 pi 返回 `ok`，不改变宿主的 `process.env` 和全局 HTTP dispatcher；按包目录和版本缓存，同一目录原地升级后用新模块比对。所装 pi 的文件类工具导入的路径函数与 `TOOL_PATH_IMPORTS` 一致。用转导出真实模块的假 pi 包验证：1.7.0 起缺少 `agent-dir-arg.js` 为 `unverifiable`，1.7.0 之前可以没有、且先取走 `--agent-dir` 的为 `mismatch`；不做 `--agent-dir` 预解析、工具路径或读文件路径（异步）规则不同时为 `mismatch`，`details` 有条数上限；模块缺失、导出缺失、加载抛错、返回值或诊断形状不认识、工具改用别的路径函数时为 `unverifiable`；子进程崩溃、超时、没有输出结果时为 `unverifiable` 且不缓存。
 - **已测名单**：`pi-tested.json` 格式正确、名单中的版本都受支持；矩阵取最旧和最新的版本（次版本线按数值排序）；格式错误的名单被拒；加入新次版本线后按顺序写回，已有的次版本线不能再加。
 - **定位 pi**：版本下限、没有上限、预发布后缀与解析不了的版本号及各自的 `unsupportedReason`、`piPath` 的两种写法和显式失败不回退、目录入口拒绝；agent 环境变量的 file URL、Windows shell 路径、波浪号和默认规范化差分边界；临时 HOME 的官方安装布局、环境变量优先级、激活版本切换、损坏 marker/路径穿越/版本不符/CLI 缺失后的 npm 回退；自动定位安装。测试通过隔离副本注入 npm 根目录，不依赖 CI 机器有官方安装。
 - **路径**：经 `checkPiRules` 与所装 pi 内部函数的差分比对（`resolveToolPath`、`resolveReadToolPath`、`normalizeWindowsShellPath`）、符号链接与不存在的部分、悬空链接、链接循环、`isWithin` 的前缀边界、三个平台的比较键；macOS 上大小写不同的路径共用一把会话写锁。
