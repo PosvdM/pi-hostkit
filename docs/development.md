@@ -154,7 +154,7 @@ npm test
 
 1. `确定 pi 版本`：版本不是 `x.y.z` 正式版时失败退出；输出版本、次版本线和这条线是否已在名单中。
 2. `test`：用这个版本调用 `test.yml` 跑三平台全量测试。次版本线已在名单中时也照常测试，以便发现补丁版本带来的问题。
-3. `开 PR 加入已测名单`：测试通过且次版本线不在名单中时，从测过的提交开分支 `pi-tested/<版本>-<运行编号>`，用 `scripts/pi-tested.mjs add` 修改名单，向触发运行的分支开 PR，再用 `gh workflow run ci.yml --ref <分支>` 触发一次普通 CI（`GITHUB_TOKEN` 开的 PR 不会自动触发 CI）。目标分支上已有同标题、未关闭的 PR 时不再开。
+3. `开 PR 加入已测名单`：测试通过且次版本线不在名单中时，从测过的提交开分支 `pi-tested/<版本>-<运行编号>`，用 `scripts/pi-tested.mjs add` 修改名单，向触发运行的分支开 PR，再用 `gh workflow run ci.yml --ref <分支>` 触发一次普通 CI。`GITHUB_TOKEN` 开的 PR 不会直接运行 CI：GitHub 为它建的 `pull_request` 运行处于等待批准（`action_required`）状态，维护者在 PR 上批准后才执行；手动触发的那次 CI 不显示在 PR 的检查列表里，PR 描述中有它的链接。目标分支上已有同标题、未关闭的 PR 时不再开。
 4. `开 issue 报告失败`：测试失败时开标题为“pi <版本> 未通过 CI 测试”的 issue；已有同标题、未关闭的 issue 时在其中追加评论。
 
 权限按任务给出：workflow 默认没有权限；读名单和测试只有 `contents: read`；开 PR 的任务有 `contents: write`、`pull-requests: write`、`actions: write`；开 issue 的任务只有 `issues: write`。开 PR 需要在仓库设置中打开“Allow GitHub Actions to create and approve pull requests”（API 字段 `can_approve_pull_request_reviews`）。public 仓库 60 天没有提交时 GitHub 会停用定时任务，需要在 Actions 页面重新启用。

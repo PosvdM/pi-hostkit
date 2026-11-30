@@ -101,7 +101,7 @@ jobs:
             "" \
             "这个 PR 把次版本线 ${LINE} 加进 \`pi-tested.json\`，普通 CI 随之改为测试名单中最旧和最新的版本。" \
             "" \
-            "PR 由 GITHUB_TOKEN 创建，不会自动触发 CI；工作流已在本分支上手动触发一次 CI，结果见本 PR 的检查列表。")
+            "PR 由 GITHUB_TOKEN 创建，它的 pull_request CI 要维护者在本 PR 上批准后才运行。工作流已在本分支上手动触发一次 CI，这次运行不显示在本 PR 的检查列表里，结果见：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/workflows/ci.yml?query=branch%3A${branch//\//%2F}")
           gh pr create --base "$BASE" --head "$branch" --title "$title" --body "$body"
           gh workflow run ci.yml --ref "$branch"
 
