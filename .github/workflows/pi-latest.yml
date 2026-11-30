@@ -5,6 +5,9 @@
 name: 跟踪 pi 最新版
 
 on:
+  # 临时：只为在非默认分支上测试本 workflow，不进入 pi-version-policy。
+  push:
+    branches: [pi-version-policy-tracktest]
   schedule:
     - cron: "23 2 * * *"
   workflow_dispatch:
