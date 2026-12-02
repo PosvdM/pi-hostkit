@@ -141,7 +141,9 @@ export const WINDOWS_SHELL_PATH_VECTORS = ["/c/x", "/C", "/mnt/d/a/b", "/cygdriv
  * 工具行为核对的沙箱布局。`root` 是一个新建的空目录（真实路径），全部输入解析后都落在它下面：
  * 工作目录 `work` 和它的子目录 `sub`（`../` 最多退到 `root`），家目录 `home`（比对子进程把 HOME、
  * USERPROFILE 设为它，`~` 落在这里），读文件路径变体所在的 `read`，pi 的 agent 目录 `agent`
- * （PI_CODING_AGENT_DIR）。
+ * （PI_CODING_AGENT_DIR），比对子进程自己的工作目录 `proc`（与任何工具的工作目录都不同，工具改为相对
+ * 进程的工作目录解析时读写落在这里），系统临时目录 `tmp`（TMPDIR、TEMP、TMP），以及比对建沙箱时写下的
+ * 归属标记 `mark`（清理旧沙箱时凭它确认目录是比对建的）。
  */
 export function behaviorSandbox(root: string) {
   const work = path.join(root, "w");
@@ -152,6 +154,9 @@ export function behaviorSandbox(root: string) {
     read: path.join(work, "read"),
     home: path.join(root, "home"),
     agent: path.join(root, "agent"),
+    proc: path.join(root, "p"),
+    tmp: path.join(root, "tmp"),
+    mark: path.join(root, ".hostkit-pirules-sandbox"),
   };
 }
 
@@ -202,6 +207,9 @@ export function toolBehaviorInputs(root: string, platform: NodeJS.Platform = pro
   }
   return inputs;
 }
+
+/** read、edit、ls 用的输入：在每个工作目录下，预测的目标都不存在（不布置）。 */
+export const MISSING_INPUTS = ["missing.txt", "~/missing.txt"] as const;
 
 /** 只给 `write` 用的输入：目标和它的父目录都还不存在。 */
 export const WRITE_NEW_INPUTS = ["fresh/new.txt", "~/fresh/new.txt"] as const;

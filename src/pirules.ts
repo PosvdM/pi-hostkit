@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
@@ -19,6 +20,11 @@ export const PIRULES_RESULT_FD = 3;
 export const PIRULES_TIMEOUT_MS = 60_000;
 
 const childPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "pirules-child.js");
+/**
+ * 子进程的 Node 选项：子进程按 Node 自己的规则解析 pi 的包入口，要用 `import.meta.resolve` 的第二个参数
+ * （从 pi 的 package.json 所在位置解析），Node 24 里它还需要这个选项。
+ */
+const CHILD_EXEC_ARGV = ["--experimental-import-meta-resolve"];
 const MAX_STDERR_CHARS = 2_000;
 /** 结果管道的内容上限，超过时认不出结果。正常的结果最多二十几条说明，远小于这个值。 */
 const MAX_RESULT_BYTES = 1024 * 1024;
@@ -64,7 +70,8 @@ export function parseChildResult(output: string, nonce: string): PiRulesCheck | 
 }
 
 /**
- * 用 `process.execPath` 运行 `pirules-child.js` 比对 `install`，每次都是新的 Node 进程和模块缓存。
+ * 用 `process.execPath` 运行 `pirules-child.js` 比对 `install`，每次都是新的 Node 进程和模块缓存。子进程的
+ * 工作目录是系统临时目录，不继承宿主的（宿主的工作目录可能是用户的项目）；子进程建好沙箱后再换到沙箱里。
  * 一次性标记经 stdin 交给子进程，结果经文件描述符 `PIRULES_RESULT_FD` 的管道传回；子进程的 stdout
  * 丢弃。超时（随后强制终止子进程）、启动失败、退出码不为 0、结果管道的内容不是恰好一行带本次标记的
  * 结果时，返回 `unverifiable`。不会 reject。
@@ -74,7 +81,8 @@ export function runPiRulesChild(install: PiInstall, timeoutMs = PIRULES_TIMEOUT_
     const nonce = randomBytes(16).toString("hex");
     let child: ChildProcess;
     try {
-      child = spawn(process.execPath, [childPath, install.packageDir, install.version, String(timeoutMs)], {
+      child = spawn(process.execPath, [...CHILD_EXEC_ARGV, childPath, path.resolve(install.packageDir), install.version, String(timeoutMs)], {
+        cwd: tmpdir(),
         stdio: ["pipe", "ignore", "pipe", "pipe"],
         windowsHide: true,
       });
@@ -134,7 +142,8 @@ const cache = new Map<string, Promise<PiRulesCheck>>();
  * 当场比对这个 pi 的参数解析（含 1.7.0 起的 `--agent-dir` 预解析）、文件类内置工具的路径规则与
  * hostkit 照搬的实现是否一致：参数用 pi 的私有模块做差分，工具在沙箱目录里实际执行。比对在一个
  * 新的 Node 子进程（`process.execPath`）里进行，pi 的模块不加载进本进程；子进程在系统临时目录下建一个
- * 沙箱目录，结束前删除（开始时还删除以前的比对留下、超过 1 小时的旧沙箱），不联网、不创建子进程。
+ * 沙箱目录，工作目录、家目录、临时目录都换到沙箱里，结束前删除沙箱（开始时还删除以前的比对留下、超过
+ * 1 小时、有归属标记证明是比对建的旧沙箱），不联网、不创建子进程或线程。
  *
  * 结果按 pi 包目录和版本缓存在本进程内；子进程本身失败（超时、启动失败、异常退出、输出认不出）
  * 得到的 `unverifiable` 不缓存，下次调用重新比对。不会 reject。只能发现差分向量覆盖到的差异。
