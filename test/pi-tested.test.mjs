@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, test } from "node:test";
 import { isSupportedPiVersion } from "../dist/index.js";
-import { TESTED_FILE, addVersion, latestRelease, lineOf, matrixVersions, parseTested } from "../scripts/pi-tested.mjs";
+import { TESTED_FILE, addVersion, bumpVersion, compareVersion, latestRelease, lineOf, matrixVersions, parseTested } from "../scripts/pi-tested.mjs";
+
+const script = path.join(import.meta.dirname, "..", "scripts", "pi-tested.mjs");
 
 describe("pi-tested.json", () => {
   test("the committed list is valid and every version is supported", () => {
@@ -37,6 +42,10 @@ describe("pi-tested.json", () => {
       { tested: { "1.5": "1.5.0-rc.1" } },
       { tested: { "1": "1.0.0" } },
       { tested: { "1.5": 150 } },
+      // 前导零：运行时按 SemVer 解析时不认这样的版本号。
+      { tested: { "1.8": "1.8.01" } },
+      { tested: { "01.8": "1.8.0" } },
+      { tested: { "1.08": "1.8.0" } },
     ]) {
       assert.throws(() => parseTested(JSON.stringify(bad)), undefined, JSON.stringify(bad));
     }
@@ -48,5 +57,55 @@ describe("pi-tested.json", () => {
     assert.throws(() => addVersion(entries, "1.6.1"), /1\.6/);
     assert.throws(() => lineOf("1.8.0-rc.1"));
     assert.equal(lineOf("1.10.3"), "1.10");
+  });
+
+  test("version numbers must be strict x.y.z without leading zeros, as the runtime parses them", () => {
+    for (const bad of ["1.8.01", "01.8.0", "1.08.0", "1.8", "1.8.0-rc.1", "v1.8.0", "1.8.0+b", ""]) {
+      assert.throws(() => lineOf(bad), /x\.y\.z/, bad);
+    }
+    assert.equal(lineOf("0.0.0"), "0.0");
+    assert.equal(lineOf("1.10.3"), "1.10");
+    const entries = parseTested(JSON.stringify({ tested: { "1.5": "1.5.0" } }));
+    assert.throws(() => addVersion(entries, "1.8.01"), /x\.y\.z/);
+    assert.throws(() => compareVersion(entries, "1.5.01"), /x\.y\.z/);
+    assert.throws(() => bumpVersion(entries, "1.5.01"), /x\.y\.z/);
+    assert.equal(latestRelease(JSON.stringify(["1.8.0", "1.8.01", "1.9.00"])), "1.8.0");
+  });
+
+  test("the command line refuses such a version and leaves the list unchanged", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "hostkit-pi-tested-"));
+    try {
+      const file = path.join(dir, "pi-tested.json");
+      const original = `${JSON.stringify({ tested: { "1.5": "1.5.0" } }, null, 2)}\n`;
+      writeFileSync(file, original);
+      const run = (...args) => spawnSync(process.execPath, [script, ...args], { env: { ...process.env, PI_TESTED_FILE: file }, encoding: "utf8" });
+      for (const args of [["add", "1.8.01"], ["bump", "1.5.01"], ["check", "1.8.01"], ["compare", "1.8.01"]]) {
+        const result = run(...args);
+        assert.equal(result.status, 1, args.join(" "));
+        assert.match(result.stderr, /x\.y\.z/, args.join(" "));
+      }
+      assert.equal(readFileSync(file, "utf8"), original);
+      // 名单里已有不合规的版本号时，matrix 也报错退出。
+      writeFileSync(file, JSON.stringify({ tested: { "1.5": "1.5.00" } }));
+      assert.equal(run("matrix").status, 1);
+      writeFileSync(file, original);
+      assert.equal(run("add", "1.8.0").status, 0);
+      assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { tested: { "1.5": "1.5.0", "1.8": "1.8.0" } });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("compares a version with the one listed on its minor line, and bumps only to a higher one", () => {
+    const entries = parseTested(JSON.stringify({ tested: { "1.5": "1.5.0", "1.8": "1.8.1" } }));
+    assert.equal(compareVersion(entries, "1.9.0"), "absent");
+    assert.equal(compareVersion(entries, "1.8.2"), "newer");
+    assert.equal(compareVersion(entries, "1.8.10"), "newer");
+    assert.equal(compareVersion(entries, "1.8.1"), "same");
+    assert.equal(compareVersion(entries, "1.8.0"), "older");
+    assert.equal(bumpVersion(entries, "1.8.10"), `${JSON.stringify({ tested: { "1.5": "1.5.0", "1.8": "1.8.10" } }, null, 2)}\n`);
+    assert.throws(() => bumpVersion(entries, "1.8.1"), /不低于/);
+    assert.throws(() => bumpVersion(entries, "1.8.0"), /不低于/);
+    assert.throws(() => bumpVersion(entries, "1.9.0"), /不在名单中/);
   });
 });

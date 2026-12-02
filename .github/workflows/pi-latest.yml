@@ -1,5 +1,6 @@
 # 每天用 npm 上 pi 的最新正式版跑一次三平台全量测试。
-# 通过且它的次版本线不在 pi-tested.json 中：开 PR 把它加进名单，并在 PR 分支上触发一次 CI。
+# 通过且它的次版本线不在 pi-tested.json 中：在这条线的分支 pi-tested/<目标分支>/<次版本线> 上把它写进名单，
+# 开 PR（同一条线只有一个分支和一个 PR，后来的更高补丁版本在同一分支上更新名单），并在 PR 分支上触发一次 CI。
 # 开 PR 的任务可以重跑：已有的分支、PR 和手动触发的 CI 都不重复建，缺哪一步补哪一步。
 # 失败：开 issue；已有同标题、未关闭的 issue 时追加评论。
 # 开 PR 需要在仓库设置中打开“Allow GitHub Actions to create and approve pull requests”。
@@ -90,68 +91,143 @@ jobs:
         with:
           node-version: 24
       - run: |
+          list=pi-tested.json
+          # 切到已有的 PR 分支后，工作区里是那个分支上的脚本，可能比本次运行的旧。先把本次运行的脚本复制出来用，
+          # 名单文件用 PI_TESTED_FILE 指向工作区。
+          cp scripts/pi-tested.mjs "$RUNNER_TEMP/pi-tested.mjs"
+          tested() { PI_TESTED_FILE="$PWD/$list" node "$RUNNER_TEMP/pi-tested.mjs" "$@"; }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # 分支名由目标分支和次版本线决定：同一条线只有一个 PR 分支，这条线上后来的补丁版本在这个分支上更新名单，
+          # 不另开 PR，免得同一个名单键出现几个互相冲突的 PR。
+          branch="pi-tested/${BASE}/${LINE}"
           title="已测 pi ${LINE}：将 ${VERSION} 加入已测名单"
-          # 分支名由目标分支和版本决定，同一目标分支、同一版本只有一个 PR 分支。按分支而不是按标题判断 PR 是否已开。
-          # 用 REST API 的 head=<所有者>:<分支> 在服务端只查本仓库这个分支开的 PR；fork 里同名分支开的 PR
-          # 不在结果中，再多也挤不掉本仓库的 PR。
-          branch="pi-tested/${BASE}/${VERSION}"
-          existing=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f base="$BASE" -f head="$GITHUB_REPOSITORY_OWNER:$branch" \
-            --jq '[.[] | select(.head.repo.full_name == env.GITHUB_REPOSITORY)][0].number // empty')
-          if [ -n "$existing" ]; then
-            echo "已有从 $branch 开到 $BASE 的 PR #$existing，不重复开。"
-          elif git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
-            # 上次推送了分支、没开成 PR（或 PR 已关闭）：确认分支上的名单加了这个版本，再用它开 PR。
-            git fetch --no-tags origin "$branch"
-            if ! git show FETCH_HEAD:pi-tested.json | jq -e --arg l "$LINE" --arg v "$VERSION" '.tested[$l] == $v' > /dev/null; then
-              echo "::error::分支 $branch 已存在，但它的 pi-tested.json 中没有 $LINE: $VERSION"
-              exit 1
-            fi
-            echo "分支 $branch 已存在，用它开 PR。"
+          if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
+            git fetch --no-tags --depth=1 origin "$branch"
+            git switch -c "$branch" FETCH_HEAD
+            order=$(tested compare "$VERSION")
+            case "$order" in
+              newer)
+                # 追加普通提交，不 force push。分支在此期间被更新时推送被拒，这一步失败，重跑即可。
+                tested bump "$VERSION"
+                git add "$list"
+                git commit -m "已测名单的 pi ${LINE} 改为 ${VERSION}"
+                git push origin "$branch"
+                echo "分支 $branch 上的名单已从这条线的旧版本更新为 ${VERSION}。"
+                ;;
+              same)
+                echo "分支 $branch 上的名单已是 ${VERSION}。"
+                ;;
+              older)
+                echo "分支 $branch 上的名单已是 ${LINE} 上比 ${VERSION} 更高的版本，跳过。"
+                exit 0
+                ;;
+              *)
+                echo "::error::分支 $branch 已存在，但它的 $list 中没有次版本线 $LINE"
+                exit 1
+                ;;
+            esac
           else
             git switch -c "$branch"
-            node scripts/pi-tested.mjs add "$VERSION"
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add pi-tested.json
+            tested add "$VERSION"
+            git add "$list"
             git commit -m "已测名单加入 pi ${VERSION}"
             git push origin "$branch"
           fi
-          if [ -z "$existing" ]; then
-            body=$(printf '%s\n' \
+
+          # GITHUB_TOKEN 开的 PR 不会自动运行 CI，工作流在分支上手动触发一次。按分支当前的提交判断是否已触发过，
+          # 分支上旧提交的 CI 不算。
+          branch_head() {
+            local sha
+            sha=$(git ls-remote --exit-code origin "refs/heads/$branch" | cut -f1)
+            if [ -z "$sha" ]; then
+              echo "::error::读不到分支 $branch 的提交" >&2
+              return 1
+            fi
+            echo "$sha"
+          }
+          head=$(branch_head)
+          ci_run=$(gh run list --workflow ci.yml --branch "$branch" --commit "$head" --event workflow_dispatch --limit 1 \
+            --json databaseId --jq '.[0].databaseId // empty')
+          # 查询期间分支可能被更新：查到的是旧提交的记录，凭它跳过派发会漏测新提交。去重后再读一次，变了就让这一步失败，重跑本任务即可。
+          after=$(branch_head)
+          if [ "$after" != "$head" ]; then
+            echo "::error::分支 $branch 在判断是否已触发 CI 期间从 $head 更新到了 $after，请重跑本任务。"
+            exit 1
+          fi
+          ci_sha="$head"
+
+          # PR 正文。只有手动触发 CI 成功后（ci_run 非空）才写“已手动触发一次 CI”和运行链接。
+          pr_body() {
+            printf '%s\n' \
               "定时跟踪在三平台上用 pi ${VERSION} 跑通了全量测试：${RUN_URL}" \
               "" \
-              "这个 PR 把次版本线 ${LINE} 加进 \`pi-tested.json\`，普通 CI 随之改为测试名单中最旧和最新的版本。" \
+              "这个 PR 把次版本线 ${LINE} 加进 \`${list}\`，记为 ${VERSION}。合并后普通 CI 改为测试名单中最旧和最新的版本。合并前 ${LINE} 上出现更高的补丁版本并通过测试时，定时跟踪在本分支上更新名单，同步本 PR 的标题和正文。" \
               "" \
-              "PR 由 GITHUB_TOKEN 创建，它的 pull_request CI 要维护者在本 PR 上批准后才运行。工作流已在本分支上手动触发一次 CI，这次运行不显示在本 PR 的检查列表里，结果见：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/workflows/ci.yml?query=branch%3A${branch//\//%2F}")
-            gh pr create --base "$BASE" --head "$branch" --title "$title" --body "$body"
-          fi
-          # GITHUB_TOKEN 开的 PR 不会自动运行 CI。分支当前的提交还没有手动触发过 CI 时触发一次；上次触发失败的，
-          # 重跑本任务即可补上。按提交判断，分支上旧提交的 CI 不算。
-          head=$(git ls-remote --exit-code origin "refs/heads/$branch" | cut -f1)
-          if [ -z "$head" ]; then
-            echo "::error::读不到分支 $branch 的提交"
-            exit 1
-          fi
-          dispatched=$(gh run list --workflow ci.yml --branch "$branch" --commit "$head" --event workflow_dispatch --limit 1 --json databaseId --jq length)
-          # 上面的判断只对 $head 成立。判断期间分支被更新了的，$head 的 CI 记录不能代表新提交，让这一步失败，重跑即可。
-          recheck=$(git ls-remote --exit-code origin "refs/heads/$branch" | cut -f1)
-          if [ "$recheck" != "$head" ]; then
-            echo "::error::分支 $branch 在判断是否已触发 CI 期间从 $head 更新到了 $recheck，请重跑本任务。"
-            exit 1
-          fi
-          if [ "$dispatched" = 0 ]; then
-            # return_run_details：接口返回这次运行的编号，用来核对它测的是不是刚才读到的提交。
-            run_id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/dispatches" \
-              -f ref="$branch" -F return_run_details=true --jq .workflow_run_id)
-            run_sha=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq .head_sha)
-            echo "已在分支 $branch 上触发 CI：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${run_id}（提交 ${run_sha}）"
-            if [ "$run_sha" != "$head" ]; then
-              # 读取提交之后分支被更新了：这次运行测的是分支上更新的提交，不是上面判断过的 $head。
-              echo "::warning::分支 $branch 在触发 CI 前从 $head 更新到了 $run_sha，CI 测的是后者；新提交可能已有一次手动触发的 CI。"
+              "PR 由 GITHUB_TOKEN 创建，它的 pull_request CI 要维护者在本 PR 上批准后才运行。"
+            if [ -n "$ci_run" ]; then
+              printf '%s\n' "" \
+                "工作流已在本分支上手动触发一次 CI，测的是提交 ${ci_sha}。这次运行不显示在本 PR 的检查列表里，结果见：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${ci_run}"
             fi
-          else
-            echo "分支 $branch 的提交 $head 已手动触发过 CI，不重复触发。"
+          }
+          # 用 REST API 的 head=<所有者>:<分支> 在服务端只查本仓库这个分支开的 PR；fork 里同名分支开的 PR
+          # 不在结果中，再多也挤不掉本仓库的 PR。没有打开的 PR（还没开成或已关闭）时开一个新的。
+          pr=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f base="$BASE" -f head="$GITHUB_REPOSITORY_OWNER:$branch" \
+            --jq '[.[] | select(.head.repo.full_name == env.GITHUB_REPOSITORY)][0].number // empty')
+          # 开 PR，或把已有 PR 的标题和正文同步成 pr_body。正文第一行是本次定时跟踪运行的链接，每次运行都不同，
+          # 比较时不算它，免得同一版本每天都改一次 PR。
+          sync_pr() {
+            local body current
+            body=$(pr_body)
+            if [ -z "$pr" ]; then
+              pr=$(gh api -X POST "repos/$GITHUB_REPOSITORY/pulls" -f base="$BASE" -f head="$branch" -f title="$title" -f body="$body" --jq .number)
+              echo "已开 PR #$pr：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/pull/$pr"
+              return
+            fi
+            current=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr" --jq '.title + "\n" + (.body // "")' | tr -d '\r')
+            if [ "${current%%$'\n'*}" = "$title" ] && [ "$(sed '1,2d' <<< "$current")" = "$(sed '1d' <<< "$body")" ]; then
+              echo "PR #$pr 的标题和正文已是最新，不改。"
+              return
+            fi
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$pr" -f title="$title" -f body="$body" > /dev/null
+            echo "已同步 PR #$pr 的标题和正文。"
+          }
+          sync_pr
+
+          if [ -n "$ci_run" ]; then
+            echo "分支 $branch 的提交 $head 已手动触发过 CI（${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${ci_run}），不重复触发。"
+            exit 0
           fi
+          # return_run_details：接口返回这次运行的编号，用来核对它测的是不是刚才读到的提交。
+          # 派发失败时这一步在这里失败，PR 正文里没有“已手动触发一次 CI”的说明；重跑本任务即可补上。
+          run_id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/dispatches" \
+            -f ref="$branch" -F return_run_details=true --jq .workflow_run_id)
+          if ! [[ "$run_id" =~ ^[0-9]+$ ]]; then
+            echo "::error::触发 CI 后没有拿到运行编号：${run_id}"
+            exit 1
+          fi
+          # 刚派发的运行有时要过几秒才能读到（接口返回 404），隔 5 秒重试，最多读 6 次。读不到时这一步失败，
+          # 正文里不写 CI 说明；重跑本任务时若去重查询查得到这次运行，就把它写进正文。
+          ci_sha=""
+          for attempt in 1 2 3 4 5 6; do
+            if sha=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq .head_sha) && [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+              ci_sha="$sha"
+              break
+            fi
+            sleep 5
+          done
+          if [ -z "$ci_sha" ]; then
+            echo "::error::已在分支 $branch 上触发 CI（运行 ${run_id}），但读不到这次运行测的提交，PR 正文暂不写 CI 说明。"
+            exit 1
+          fi
+          ci_run="$run_id"
+          echo "已在分支 $branch 上触发 CI：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${ci_run}（提交 ${ci_sha}）"
+          if [ "$ci_sha" != "$head" ]; then
+            # 读取提交之后分支被更新了：这次运行测的是分支上更新的提交，不是上面判断过的 $head。
+            echo "::warning::分支 $branch 在触发 CI 前从 $head 更新到了 $ci_sha，CI 测的是后者；新提交可能已有一次手动触发的 CI。"
+          fi
+          sync_pr
 
   report-failure:
     name: 开 issue 报告失败

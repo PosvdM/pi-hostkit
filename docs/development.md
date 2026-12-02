@@ -15,11 +15,11 @@
 | `src/index.ts` | 包入口，重新导出各模块的公开接口 |
 | `src/locate.ts` | `locatePi`、最低 pi 版本（`MIN_PI_VERSION`）和版本是否受支持的判断 |
 | `src/pirules.ts` | `checkPiRules`：拉起比对子进程、解析它的结果、按 pi 包目录和版本缓存 |
-| `src/pirules-child.ts` | 比对子进程：建沙箱、拦下联网和创建子进程，加载所给 pi 的参数模块用差分向量比对参数解析，再调用 `src/pirules-tools.ts` 核对工具；删除沙箱和以前留下的旧沙箱 |
-| `src/pirules-tools.ts` | 比对子进程用：沙箱的布置和环境变量、联网和创建子进程的拦截，从 pi 的包入口取工具工厂，在沙箱里执行 read、write、edit、ls、grep、find，核对它们访问的路径 |
+| `src/pirules-child.ts` | 比对子进程：建沙箱并写归属标记、拦下联网和创建子进程等操作，加载所给 pi 的参数模块用差分向量比对参数解析，再调用 `src/pirules-tools.ts` 核对工具；删除沙箱和以前留下的、有归属标记的旧沙箱 |
+| `src/pirules-tools.ts` | 比对子进程用：沙箱的布置、工作目录和环境变量，联网、创建子进程和线程等操作的拦截，按 Node 的模块解析找到 pi 的包入口并取工具工厂，在沙箱里执行 read、write、edit、ls、grep、find，核对它们访问的路径、报的错和返回值的形状 |
 | `src/pirules-vectors.ts` | 差分向量和工具行为核对的沙箱布局，`checkPiRules` 和测试共用 |
 | `pi-tested.json` | hostkit 的已测名单，只供 CI 使用，见 [design.md](design.md#pi-版本) |
-| `scripts/pi-tested.mjs` | 读写已测名单：输出 CI 矩阵、判断某个版本的次版本线是否已在名单中、把版本加进名单 |
+| `scripts/pi-tested.mjs` | 读写已测名单：输出 CI 矩阵、判断某个版本的次版本线是否已在名单中、把版本加进名单、与名单里同一条线的版本比较或替换；版本号只认严格的 `x.y.z` |
 | `src/rpc.ts` | `JsonlSplitter`（按 LF 分帧）和 `StdioRpcTransport`（命令与响应关联、事件分发、错误类） |
 | `src/process.ts` | `spawnManaged`、`ManagedProcess.stop`、`stopByIdentity`、`isSameProcess`；Linux cgroup scope 的检测与终止；快照模式的记录与终止 |
 | `src/snapshots.ts` | 快照记录及逐目标停止、错误收集、退出复查；父身份查询失败只丢弃相关分支，快照错误写入报告；不作为包入口导出 |
@@ -90,7 +90,7 @@ npm test
 | `test/cgroup-faults.test.mjs` | cgroup 旧内核退回、逐 PID 信号与查询错误、部分/最终列举失败、已知身份及未知哨兵、独立 pi 保底 |
 | `test/windows-mutex.test.mjs` | Windows mutex 的 owner、DACL、跨进程互斥、真实异主对象拒绝；CI 不允许异主测试跳过 |
 | `test/piargs.test.mjs` | pi 参数解析，含 `--agent-dir` 预解析 |
-| `test/pirules.test.mjs` | `checkPiRules`：所装 pi 返回 `ok`、缓存、原地升级、不影响宿主进程；用假 pi 包构造的 `mismatch`（各工具换用别的路径规则）和 `unverifiable`（含子进程崩溃、超时和冒充结果）；结果与工具代码的写法无关；沙箱、旧沙箱的清理、联网和创建子进程的拦截 |
+| `test/pirules.test.mjs` | `checkPiRules`：所装 pi 返回 `ok`、缓存、原地升级、不影响宿主进程；用假 pi 包构造的 `mismatch`（各工具换用别的路径规则、目标不存在时改访问别的目标、输出同时含诱饵、相对进程的工作目录或临时目录读写、包入口的条件导出顺序）和 `unverifiable`（含返回值形状不认识、子进程崩溃、超时和冒充结果）；结果与工具代码的写法无关；沙箱、旧沙箱的清理、各种联网和创建子进程途径的拦截 |
 | `test/pirules-paths.test.mjs` | hostkit 的路径函数与所装 pi 的私有函数 `resolveToCwd`、`resolveReadPathAsync`、`normalizeWindowsShellPath` 的函数级差分比对，覆盖行为核对执行不了的输入（UNC，非 Windows 平台上的盘符形式） |
 | `test/pi-tested.test.mjs` | 已测名单的格式、CI 矩阵和加入新版本 |
 | `test/gate.test.mjs` | 启动门闩本身：用 `test/fixtures/marker-entry.mjs` 代替 pi 的入口，检查拒绝放行时入口没有加载、放行后入口拿到的参数和下一行输入 |
@@ -155,9 +155,14 @@ npm test
 
 `.github/workflows/pi-latest.yml` 每天 UTC 02:23 在默认分支上运行，也可以手动触发；手动触发时可以用 `version` 输入指定要测的版本，留空时取 npm 上 `@earendil-works/pi-coding-agent` 最新的正式版（`scripts/pi-tested.mjs latest` 从 `npm view … versions --json` 中挑选）。`latest` 标签可能指向预发布版，所以不用它。
 
-1. `确定 pi 版本`：版本不是 `x.y.z` 正式版时失败退出；输出版本、次版本线和这条线是否已在名单中。
+1. `确定 pi 版本`：版本不是 `x.y.z` 正式版时失败退出；输出版本、次版本线和这条线是否已在名单中。名单脚本只认严格的 `x.y.z`：各段是没有前导零的非负整数，与运行时 `isSupportedPiVersion` 按 SemVer 解析的规则一致；各子命令读到或要写入 `1.8.01` 这类版本号时报错退出，不写名单。修改其中一方的规则时同步修改另一方。
 2. `test`：用这个版本调用 `test.yml` 跑三平台全量测试。次版本线已在名单中时也照常测试，以便发现补丁版本带来的问题。
-3. `开 PR 加入已测名单`：测试通过且次版本线不在名单中时，从测过的提交开分支 `pi-tested/<目标分支>/<版本>`，用 `scripts/pi-tested.mjs add` 修改名单，向触发运行的分支（目标分支）开 PR，再用 workflow dispatch 接口（`POST …/actions/workflows/ci.yml/dispatches`）在该分支上触发一次普通 CI。`GITHUB_TOKEN` 开的 PR 不会直接运行 CI：GitHub 为它建的 `pull_request` 运行处于等待批准（`action_required`）状态，维护者在 PR 上批准后才执行；手动触发的那次 CI 不显示在 PR 的检查列表里，PR 描述中有它的链接。这一步可以重跑，每一步都先看是否已经做过：从本仓库这个分支开到目标分支的未关闭 PR 已存在时不再开（用 REST API 的 `head=<所有者>:<分支>` 在服务端过滤，fork 中同名分支开的 PR 不在结果中）；分支已存在而没有 PR 时，确认分支上的名单确实加了这个版本，再用它开 PR（不一致时报错）；分支当前的提交已有手动触发的 CI 运行时不再触发（分支上旧提交的运行不算）；这项判断前后各读一次分支的提交，两次不同（判断期间分支被更新）时这一步失败，重跑即可。所以 PR 开好后触发 CI 失败的，重跑这个任务即可补上。触发 CI 时带 `return_run_details` 取得运行编号，再核对这次运行测的提交：读取分支提交之后、触发之前分支被更新的，这次运行测的是更新后的提交，任务照常成功并给出警告（更新后的提交可能已有一次手动触发的 CI，这时会多跑一次）。
+3. `开 PR 加入已测名单`：测试通过且次版本线不在目标分支（触发运行的分支，定时运行时为 main）的名单中时，把这个版本写进分支 `pi-tested/<目标分支>/<次版本线>`（如 `pi-tested/main/1.8`）的名单，向目标分支开 PR，再用 workflow dispatch 接口（`POST …/actions/workflows/ci.yml/dispatches`）在该分支上触发一次普通 CI。同一条线只有一个分支和一个 PR，同一个名单键不会出现几个互相冲突的 PR。
+   - 分支不存在时，从测过的提交开分支，用 `scripts/pi-tested.mjs add` 写入名单。分支已存在时，用 `scripts/pi-tested.mjs compare` 比较分支名单里这条线的版本和这次的版本：这次的更高，在分支上追加一个普通提交更新名单（`scripts/pi-tested.mjs bump`，不 force push），同步 PR 的标题和正文，再触发一次 CI；相同，不改分支，只补上缺的 PR、CI 和 PR 正文里的 CI 说明；这次的更低，跳过，什么都不做；分支名单里没有这条线，报错。分支上的脚本可能比本次运行的旧，这一步先把本次运行的 `scripts/pi-tested.mjs` 复制到 `$RUNNER_TEMP`，切到分支后用它读写名单（`PI_TESTED_FILE` 指向工作区的名单）。
+   - `GITHUB_TOKEN` 开的 PR 不会直接运行 CI：GitHub 为它建的 `pull_request` 运行处于等待批准（`action_required`）状态，维护者在 PR 上批准后才执行；手动触发的那次 CI 不显示在 PR 的检查列表里。PR 正文写有这次定时跟踪运行的链接；只有手动触发 CI 成功后，正文才写“已手动触发一次 CI”、这次运行的链接和它测的提交。顺序是先开或同步 PR（还没触发 CI 时正文不写这句），再触发 CI，成功后把这句写进正文；触发失败时这一步失败，正文里没有这句。
+   - 这一步可以重跑，缺哪一步补哪一步。查 PR 时用 REST API 的 `head=<所有者>:<分支>` 在服务端过滤，只认本仓库这个分支开的、打开的 PR，fork 中同名分支开的 PR 不在结果中；没有打开的 PR（上次没开成或 PR 已关闭）时开一个新的。已有 PR 时，标题或正文和应有的不同就更新；正文第一行是定时跟踪运行的链接，每次运行都不同，比较时不算它，同一版本的 PR 不会每天被改一次。推送分支用普通推送，分支在此期间被更新时推送被拒，这一步失败，重跑即可。维护者关闭某条线的 PR 后，只要目标分支的名单里还没有这条线，下一次定时跟踪仍会为它开 PR。
+   - 是否已触发 CI 按分支当前的提交判断：已有手动触发的 CI 运行时不再触发（分支上旧提交的运行不算）。这项判断前后各读一次分支的提交，两次不同（判断期间分支被更新）时这一步失败，重跑即可。触发 CI 时带 `return_run_details` 取得运行编号，再读这次运行测的提交。刚派发的运行有时要过几秒才能读到（接口返回 404），读取时隔 5 秒重试，最多读 6 次；仍读不到时这一步失败，PR 正文不写 CI 说明。读取分支提交之后、触发之前分支被更新的，这次运行测的是更新后的提交，任务照常成功并给出警告（更新后的提交可能已有一次手动触发的 CI，这时会多跑一次）。
+   - GitHub 故障时有两种情况会多派发一次 CI，只多耗一次 CI，不会漏测：是否已触发 CI 的判断依据是带过滤条件（分支、提交、事件）的运行查询，这类查询的结果可能滞后，查不到刚派发的运行，这时重跑会再派发一次；派发成功后读运行信息重试 6 次仍是 404 时这一步失败，而 CI 已经派发，重跑时如果运行查询还查不到这次运行，也会再派发一次。
 4. `开 issue 报告失败`：测试失败时开标题为“pi <版本> 未通过 CI 测试”的 issue；已有同标题、未关闭的 issue 时在其中追加评论。
 
 脚本以 `bash -eo pipefail` 运行（workflow 的 `defaults.run.shell: bash`），管道中任何一步失败都让这一步失败，例如读不到分支的提交时不会按空值继续。
