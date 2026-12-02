@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, symlinkSync } from "node:fs";
-import { chmod, mkdir, realpath, writeFile } from "node:fs/promises";
+import { existsSync, readdirSync, readFileSync, symlinkSync } from "node:fs";
+import { chmod, lutimes, mkdir, realpath, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -215,6 +215,62 @@ export const other = (cwd) => ({ name: "read", execute: async (_id, { path }) =>
     assert.equal(env.offline, "1");
     assert.equal(env.proxy, "http://127.0.0.1:9");
     assert.equal(existsSync(sandbox), false, "the sandbox is removed");
+  });
+
+  test("a check removes sandboxes left over an hour ago by earlier checks, and nothing else", async () => {
+    const tmp = path.join(root, "stale-tmp");
+    await mkdir(tmp);
+    const hoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    const make = async (name, kind = "dir") => {
+      const p = path.join(tmp, name);
+      if (kind === "dir") {
+        await mkdir(path.join(p, "w", "sub"), { recursive: true });
+        await writeFile(path.join(p, "w", "a.txt"), "x");
+      } else {
+        await writeFile(p, "x");
+      }
+      await utimes(p, hoursAgo, hoursAgo);
+      return p;
+    };
+    const stale = await make("hostkit-pirules-sandbox-Ab12Cd");
+    const fresh = path.join(tmp, "hostkit-pirules-sandbox-Fresh1");
+    await mkdir(fresh);
+    const kept = [
+      fresh,
+      await make("hostkit-pirules-sandbox-toolong"),
+      await make("hostkit-pirules-Ab12Cd"),
+      await make("hostkit-pirules-test-Ab12Cd"),
+      await make("hostkit-pirules-sandbox-File01", "file"),
+    ];
+    let target;
+    if (!isWin) {
+      // 名字符合的旧链接：链接和它指向的目录都不动。
+      target = await make("link-target");
+      const link = path.join(tmp, "hostkit-pirules-sandbox-Link01");
+      symlinkSync(target, link, "dir");
+      await lutimes(link, hoursAgo, hoursAgo);
+      kept.push(link, path.join(target, "w", "a.txt"));
+    }
+    const saved = { TMPDIR: process.env.TMPDIR, TEMP: process.env.TEMP, TMP: process.env.TMP };
+    Object.assign(process.env, { TMPDIR: tmp, TEMP: tmp, TMP: tmp });
+    let check;
+    try {
+      ({ check } = await runPiRulesChild(real));
+    } finally {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+    assert.deepEqual(check, { ok: true });
+    assert.equal(existsSync(stale), false, "the stale sandbox is removed");
+    for (const p of kept) assert.ok(existsSync(p), p);
+    // 这次比对自己的沙箱也在这个临时目录里，比对结束后已删。
+    assert.deepEqual(readdirSync(tmp).filter((name) => /^hostkit-pirules-sandbox-[A-Za-z0-9]{6}$/.test(name)).sort(), [
+      "hostkit-pirules-sandbox-File01",
+      "hostkit-pirules-sandbox-Fresh1",
+      ...(isWin ? [] : ["hostkit-pirules-sandbox-Link01"]),
+    ]);
   });
 
   test("network access during the check is blocked and makes the result unverifiable", async () => {

@@ -14,7 +14,7 @@
 // 再加载拿到的仍是旧模块。
 
 import { writeSync } from "node:fs";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { lstat, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -31,6 +31,11 @@ interface PiArgModules {
 }
 
 const MAX_DETAILS = 20;
+/** 沙箱目录名的前缀；`mkdtemp` 在其后加 6 个字母或数字。 */
+const SANDBOX_PREFIX = "hostkit-pirules-sandbox-";
+const SANDBOX_NAME = /^hostkit-pirules-sandbox-[A-Za-z0-9]{6}$/;
+/** 修改时间早于这么久的沙箱视为遗留。一次比对最长 60 秒，期间沙箱根目录的内容一直在变。 */
+const STALE_SANDBOX_MS = 60 * 60 * 1000;
 /** 从这个版本起，pi 的 `main` 先用 `dist/cli/agent-dir-arg.js` 取走 `--agent-dir`。 */
 const AGENT_DIR_SINCE = [1, 7, 0];
 
@@ -157,11 +162,39 @@ function compareArgs(pi: PiArgModules, rules: PiArgRules, sessionFile: string, o
   }
 }
 
+/**
+ * 删除 `dir` 里以前的比对留下的沙箱（比对子进程超时被强制结束时来不及删）：只删名字符合
+ * `SANDBOX_NAME`、本身是目录（不是链接）、修改时间超过 `STALE_SANDBOX_MS` 的，POSIX 上还要属于
+ * 当前用户。尽力而为，出错的跳过，不影响比对。
+ */
+async function removeStaleSandboxes(dir: string): Promise<void> {
+  let entries: string[];
+  try {
+    entries = await readdir(dir);
+  } catch {
+    return;
+  }
+  const now = Date.now();
+  for (const name of entries) {
+    if (!SANDBOX_NAME.test(name)) continue;
+    const p = path.join(dir, name);
+    try {
+      const stat = await lstat(p);
+      if (!stat.isDirectory() || now - stat.mtimeMs < STALE_SANDBOX_MS) continue;
+      if (process.getuid && stat.uid !== process.getuid()) continue;
+      await rm(p, { recursive: true, force: true, maxRetries: 2 });
+    } catch {
+      // 删不掉的留到下次。
+    }
+  }
+}
+
 /** 在本进程内比对 `packageDir` 处的 pi（版本为 `version`），结束前删除沙箱。不会 reject。 */
 async function runCheck(packageDir: string, version: string): Promise<PiRulesCheck> {
+  await removeStaleSandboxes(tmpdir());
   let root: string;
   try {
-    root = await realpath(await mkdtemp(path.join(tmpdir(), "hostkit-pirules-")));
+    root = await realpath(await mkdtemp(path.join(tmpdir(), SANDBOX_PREFIX)));
   } catch (error) {
     return { ok: false, reason: "unverifiable", details: [`无法创建比对用的临时目录：${describe(error)}`] };
   }

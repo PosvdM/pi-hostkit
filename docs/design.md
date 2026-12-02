@@ -125,23 +125,39 @@ export type PiRulesCheck =
   | { ok: false; reason: "mismatch" | "unverifiable"; details: string[] };
 ```
 
-- **子进程**：比对在 `process.execPath` 运行的子进程 `dist/pirules-child.js` 中进行，Node 参数为 `PIRULES_CHILD_EXEC_ARGV`（`--experimental-import-meta-resolve`，见“工具用的路径函数”）。pi 的模块不加载进宿主进程，原因有三：pi 1.5.0 到 1.7.0 的参数模块在加载时经 Undici 替换全局 HTTP dispatcher；比对时 `applyAgentDirArg` 会写 `process.env`；Node 按文件 URL 缓存模块，pi 在同一目录原地升级后，同一进程再加载拿到的仍是旧模块。子进程超过 60 秒没有结束（随后被强制终止）、启动失败、退出码不为 0、没有给出可识别的结果时，返回 `unverifiable`。
+- **子进程**：比对在 `process.execPath` 运行的子进程 `dist/pirules-child.js` 中进行。pi 的模块不加载进宿主进程，原因有四：pi 1.5.0 到 1.7.0 的参数模块在加载时经 Undici 替换全局 HTTP dispatcher；比对时要改 `process.env`（指向沙箱，`applyAgentDirArg` 也会写）；要替换 Node 内置模块的函数，拦下联网和创建子进程；Node 按文件 URL 缓存模块，pi 在同一目录原地升级后，同一进程再加载拿到的仍是旧模块。子进程超过 60 秒没有结束（随后被强制终止）、启动失败、退出码不为 0、没有给出可识别的结果时，返回 `unverifiable`。
 - **结果的回传**：宿主为每次比对生成一个一次性标记，写进子进程的 stdin 后关闭 stdin；子进程在加载 pi 的模块之前读出它。比对结果是 `<标记> <PiRulesCheck 的 JSON>` 一行，写到文件描述符 3 上一条单独的管道（`PIRULES_RESULT_FD`）。宿主只认这条管道的内容恰好是一行、以本次标记开头、JSON 形状正确的结果。子进程的 stdout 被丢弃，pi 的模块写 stdout 不影响结果；它们读不到已经消费掉的标记，写到管道里的内容也会让结果变成认不出（`unverifiable`），无法冒充 `ok`。这个标记防不住已加载进子进程的 pi 模块篡改结果：它们可以在比对结束前改写同一进程中的 `JSON.stringify` 或 `writeSync`，把 `mismatch` 写成 `ok`。要做到这一点，pi 自己的代码必须是恶意的，而 pi 本来就以同一用户的身份运行，所以不防这种情况。
 - **残留进程**：宿主被强制结束后，子进程靠自己的定时器在同样的时限后退出；但 pi 的模块在加载时陷入同步死循环时这个定时器不会触发。超时后宿主只终止子进程本身，不处理它的后代。这两种情况见 issue #18。
-- **比对内容**：用 `src/pirules-vectors.ts` 的差分向量逐项比较。参数解析：版本不低于 1.7.0（或解析不了）时用 `dist/cli/agent-dir-arg.js` 的 `applyAgentDirArg` 加 `dist/cli/args.js` 的 `parseArgs`，对照 `parsePiArgs` 的 `"1.7"` 规则；更早的版本只用 `parseArgs`，对照 `"1.5"` 规则（见“pi 参数规则”）。`parseArgs` 的诊断只认 `{ type: "error" | "warning", message: string }`，其他形状为 `unverifiable`。工具路径：`dist/core/tools/path-utils.js` 的 `resolveToCwd`、`resolveReadPathAsync` 和 `dist/utils/paths.js` 的 `normalizeWindowsShellPath`，对照“路径规范化”中的同名规则。读文件路径的比对要在系统临时目录下建一个目录和几个文件，结束后删除。
-- **工具用的路径函数**：比对的路径函数只有在内置工具确实调用它们时才代表 pi 的行为。pi 1.5.0 到 1.7.0 中，`read` 用 `resolveReadPathAsync`，`write`、`edit`（含 `edit-diff.js`）、`find`、`grep`、`ls` 用 `resolveToCwd`，`find`、`ls` 另用 `pathExists` 判断存在与否。这张表在 `src/pirules-child.ts` 的 `TOOL_PATH_IMPORTS`，`checkPiRules` 在加载 pi 的模块之前按下面的步骤核对它（`src/pirules-imports.ts`）：
-  1. 列出 `dist/core/tools/` 下一层的 `.js`、`.mjs`、`.cjs` 文件，`path-utils.js` 本身和只用于显示的 `render-utils.js` 除外；`renderers/` 等子目录只用于显示，不检查。
-  2. 用 [acorn](https://github.com/acornjs/acorn) 把每个文件解析成语法树（`.cjs` 按脚本，其余按 ES 模块），取出全部模块引用：静态导入、重导出（`export … from`）、动态 `import()`、`require(…)`，以及 `createRequire(…)` 得到的函数的调用（赋给变量后调用，或直接调用）。动态 `import()` 的参数不是字符串字面量（或不含插值的模板字符串）、`require` 的参数不是一个字符串字面量、`require` 或 `createRequire` 被当作值传递或以其他方式使用时，无法确定引用的模块，为 `unverifiable`。注释和字符串中的文字不是引用。
-  3. 每个说明符都按 Node 的规则解析成文件：`import` 和重导出用 `import.meta.resolve(说明符, 工具文件的 URL)`，与 Node 加载这个工具文件时的解析相同（相对路径中的 `.`、`..` 段、百分号编码、查询串、绝对路径、`file:` URL、包名和包的 `imports` 都按 Node 的规则处理）；`require` 用 `createRequire(工具文件).resolve`。Node 内置模块跳过；解析失败、解析结果是 `data:` 等非文件 URL、文件不存在，都为 `unverifiable`。`import.meta.resolve` 的第二个参数要靠 `--experimental-import-meta-resolve` 启用，子进程先探测它确实生效，否则为 `unverifiable`。
-  4. 把解析到的文件和两个路径模块 `dist/core/tools/path-utils.js`、`dist/utils/paths.js` 比较：两者的真实路径（`fs.realpathSync.native`，Windows 上得到磁盘上的实际大小写）相同，或文件标识（`dev` 和 `ino`）相同，就是同一个文件。不比较说明符的字符串，所以同一文件的各种写法（含 Windows 和 macOS 上大小写不同的写法）都认作路径模块；另一个 pi 包中的同名文件不是。
-  5. 引用路径模块的方式只认能完整识别的具名导入 `import { a, b } from …`（不带别名）；默认导入、命名空间导入、别名、字符串名、只为副作用的导入、重导出、动态 `import()`、`require` 引用路径模块时为 `unverifiable`：这些写法引入的函数可能就是工具实际调用的，而它们不在比对之列。
-  6. 把每个文件从两个路径模块具名导入的名字与 `TOOL_PATH_IMPORTS` 逐文件比较；有出入（工具改用别的函数、新增导入路径函数的工具、表中的工具不再导入）为 `unverifiable`。
+- **步骤**：子进程依次读出一次性标记；删除以前的比对留下的旧沙箱；建沙箱，把本进程的环境变量指向它；拦下联网和创建子进程；比对参数解析；加载 pi 的包入口；再设一次沙箱的环境变量（撤销参数比对期间 pi 的模块可能做的修改），核对工具；删除沙箱；写回结果。
+- **沙箱**：系统临时目录下用 `mkdtemp` 建的 `hostkit-pirules-sandbox-XXXXXX`，以它的真实路径为根 `R`：
+  - 目录：`R/w`、`R/w/sub`（工具的工作目录）、`R/w/read`（读文件路径的变体）、`R/home`（家目录）、`R/agent`（agent 目录），以及 grep 用的占位程序 `R/agent/bin/rg`（Windows 为 `rg.exe`）：空文件，权限 `0600`。
+  - 环境变量：`HOME`、`USERPROFILE` 指向 `R/home`，`PI_CODING_AGENT_DIR` 指向 `R/agent`，`PI_OFFLINE=1`；`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`（含小写形式）指向连不上的 `http://127.0.0.1:9`，删除 `NO_PROXY`。这些变量在加载 pi 的任何模块之前设好，因为 pi 1.5.0 在模块加载时就读取 agent 目录。
+  - 向量中的绝对路径、`file:` URL、`~` 和 `..` 都用沙箱的路径构造，解析后落在 `R` 之内，比对不碰真实的家目录和项目。
+  - 比对结束前删除沙箱。子进程被强制结束时沙箱来不及删除；下一次比对开始时，删除系统临时目录中名字符合 `hostkit-pirules-sandbox-` 加 6 个字母或数字、本身是目录（不是链接）、修改时间超过 1 小时的项，POSIX 上只删当前用户的。一次比对最长 60 秒，期间沙箱根目录的内容一直在变，所以 1 小时内修改过的沙箱不会是遗留的。
+- **联网和子进程的拦截**：加载 pi 的模块之前，替换 `child_process` 的 `spawn`、`spawnSync`、`exec`、`execSync`、`execFile`、`execFileSync`、`fork`，`net.Socket.prototype.connect`（`fetch` 和 TLS 连接也经过它），`dns`、`dns.promises` 及其 `Resolver` 的 `lookup*`、`resolve*`、`reverse*`，以及 `dgram.createSocket`，再用 `syncBuiltinESMExports` 同步给 ESM 的具名导入。替换后的函数抛错并记下这次尝试。加载包入口后和每次执行工具后，只要有记录就是 `unverifiable`，工具吞掉了错误也一样。
+- **参数解析的比对**：用 `src/pirules-vectors.ts` 的 `argsVectors` 逐项比较。版本不低于 1.7.0（或解析不了）时用 `dist/cli/agent-dir-arg.js` 的 `applyAgentDirArg` 加 `dist/cli/args.js` 的 `parseArgs`，对照 `parsePiArgs` 的 `"1.7"` 规则；更早的版本只用 `parseArgs`，对照 `"1.5"` 规则（见“pi 参数规则”）。`parseArgs` 的诊断只认 `{ type: "error" | "warning", message: string }`，其他形状为 `unverifiable`。pi 的解析过程对 `process.env` 的修改在每个向量之后撤销。
+- **工具的行为核对**（`src/pirules-tools.ts`）：从 pi 的包入口加载 `createReadTool`、`createWriteTool`、`createEditTool`、`createLsTool`、`createGrepTool`、`createFindTool`，在沙箱里创建工具并调用它的 `execute`，看它实际访问的是不是 hostkit 的规则预测的目标（read 为 `resolveReadToolPath`，其余为 `resolveToolPath`，见“路径规范化”）。包入口取 `package.json` 的 `exports["."]`，按 `node`、`import`、`default` 条件选，没有 `exports` 时用 `main`。核对不分析工具的代码，工具经由哪个模块、用什么写法取得路径函数都不影响结果。
+  - 输入（`toolBehaviorInputs`）：`.`、相对路径、`./`、`../`、`dir/../`、`@`、`@@`、`~`、`~/`、`@~/`、`~\`、Unicode 空格（`U+00A0`、`U+2003`、`U+3000`、`U+202F`）、开头的空格、指向沙箱的 `file:` URL、沙箱里的绝对路径、`@` 加绝对路径；Windows 上再加由沙箱路径构造的 `/c/…`、`/C/…`、`/mnt/c/…`、`/cygdrive/c/…`。
+  - 工作目录（`toolBehaviorCwds`）：`R/w`、`R/w/sub`、`~`。每个输入与每个工作目录组合执行一次。
+  - read 另用 `READ_PATH_VECTORS`：在 `R/w/read` 下放 macOS 截图名（窄不换行空格）、NFD 加弯引号的文件名、NFD 文件名和一个普通文件，输入是它们的普通写法和一个不存在的文件。write 另用 `WRITE_NEW_INPUTS`，目标和它的父目录都还不存在。
+- **各工具的核对方式**：
+  - **read**：每个预测的目标放一个内容唯一的文件。容易混淆的其他解释也各放一个内容不同的诱饵文件：不去掉 `@`、去掉全部 `@`、不换 Unicode 空格、不展开 `~` 或 `file:` URL，都按字面相对工作目录解析。输出里应当出现预测文件的内容；出现诱饵的内容为 `mismatch`，哪个文件的内容都没有为 `unverifiable`。
+  - **edit**：每个文件里有一行 `hostkit-pirules-edit-me`，edit 把它换成唯一的标记。比较执行前后整个沙箱的快照（目录，文件的大小和修改时间）：只有预测的文件被改了、而且含有标记，才算一致；改了别的文件或建了别的目录为 `mismatch`。核对后把沙箱恢复原样。
+  - **ls**：预测的目标和诱饵都建成目录，每个目录里放一个名字唯一的标记项，按输出里的标记项判断列出的是哪个目录。
+  - **grep、find**：两者平时调用外部程序 rg、fd，pi 找不到时会联网下载。核对时给工厂传自定义的 `operations`，记下工具交给文件操作的路径，不运行 rg、fd：grep 的 `isDirectory` 记下路径后抛错，执行到此为止；find 的 `exists` 返回 true、`glob` 返回空列表，必须恰好先 `exists` 后 `glob` 各一次、路径相同。grep 在解析路径之前要先经 `ensureTool` 找到 rg，沙箱里的占位文件让它找到；占位文件不会运行（创建子进程被拦下，空文件也没有执行权限）。工具没有经过 `operations`、经过的次数或顺序不对、路径不止一个，都是 `unverifiable`。
+  - **write**：放在最后，只在前面的核对全部一致时才执行，核对方式同 edit。工具改变了取家目录或解析路径的方式时，先由不改动文件的核对发现，免得写到沙箱外面。
 
-  文件读不了、语法解析失败，也是 `unverifiable`。只看工具文件自己的引用：工具经由别的模块间接拿到路径函数（例如另一个模块转导出了它），这里发现不了，见“局限”。
-- **结果**：全部一致为 `ok`；有不一致为 `mismatch`，`details` 列出前 20 处。私有模块找不到、加载出错、导出的不是函数、返回值形状不认识、工具用的路径函数有出入或核对不了、临时目录建不了、子进程没有给出结果，都是 `unverifiable`。函数不会 reject。`details` 只供显示，不要按内容做判断。
+  每次执行限时 10 秒。pi 1.5.0、1.6.1、1.7.0 上每次比对执行 read 64 次、edit 60 次、ls 66 次、grep 66 次、find 66 次、write 71 次。
+- **结果**：全部一致为 `ok`；有不一致为 `mismatch`，`details` 列出前 20 处，再加一条剩余的处数。不一致包括：参数解析的字段不同；工具访问了预测目标以外的文件或目录；工具报找不到 hostkit 预测存在的目标（`ENOENT`、not found 一类的错误）；grep、find 交给文件操作的路径不同。以下情况为 `unverifiable`：私有模块或包入口找不到、加载出错、导出的不是函数；工厂抛错或返回的工具没有 `execute`；返回值或诊断的形状不认识；执行抛出其他错误或超过 10 秒；输出里认不出读到或列出的是哪个文件；尝试联网或创建子进程；沙箱建不了；子进程没有给出结果。已经发现不一致之后，后面的核对无法进行时，结果也是 `unverifiable`：两者都不是 `ok`，宿主都不应当放行。函数不会 reject。`details` 只供显示，不要按内容做判断。
 - **版本差异**：`agent-dir-arg.js` 从 pi 1.7.0 起才有。版本低于 1.7.0 时不加载这个模块，含 `--agent-dir` 的向量按未知选项比对；1.7.0 起（包括版本号解析不了时）缺少它就是 `unverifiable`。
-- **缓存**：结果按 pi 包目录和版本缓存在当前进程内，同一个 pi 只比对一次；子进程本身失败得到的 `unverifiable` 不缓存，下次调用重新比对。本机（Windows）一次比对约 0.3 秒，大部分是子进程启动、解析工具文件和加载 pi 模块的时间。
-- **局限**：只能发现向量覆盖到的差异。pi 在 `main` 里新增的、不在上述模块中的参数预处理（类似 1.7.0 新增 `--agent-dir` 那样另建模块），工具在调用路径函数之前或之后另做的路径处理，以及工具经由其他模块间接取得路径函数（只检查工具文件自己的引用），都发现不了；这类变化靠定时 CI 跟踪和人工核对。运行中的 pi 加载的是 `dist/bundle/` 下打包后的代码，比对的是同一次构建产出的 `dist/cli/`、`dist/core/`、`dist/utils/` 模块。
+- **缓存**：结果按 pi 包目录和版本缓存在当前进程内，同一个 pi 只比对一次；子进程本身失败得到的 `unverifiable` 不缓存，下次调用重新比对。本机（Windows）一次比对约 2.5 秒，大部分是加载 pi 的模块和执行约 390 次工具的时间。
+- **局限**：
+  - 只能发现向量覆盖到的差异。pi 在 `main` 里新增的、不在上述模块中的参数预处理（类似 1.7.0 新增 `--agent-dir` 那样另建模块），以及工具对向量以外的输入另做的路径处理，都发现不了；这类变化靠定时 CI 跟踪和人工核对。
+  - UNC 路径（会访问网络）和非 Windows 平台上的 `/c/…`、`/mnt/…`、`/cygdrive/…`（位于根目录下，不在沙箱里）不实际执行。它们只由 `test/pirules-paths.test.mjs` 把 hostkit 的路径函数与所装 pi 的私有函数 `resolveToCwd`、`resolveReadPathAsync`、`normalizeWindowsShellPath` 做函数级比对，CI 只在已测名单中最旧和最新的版本上运行；未测过的版本在这些输入上没有保证。
+  - grep、find 核对的是工具交给文件操作的路径，不是 rg、fd 实际打开的文件：pi 把路径交给 rg、fd 之后的处理不在核对之内。
+  - 运行中的 pi 由 `dist/bundle/cli.js` 启动，加载的是打包后的代码；核对执行的是同一次构建产出的包入口 `dist/index.js` 及其加载的模块。
+  - 拦截只覆盖上面列出的 Node 内置函数，pi 经原生模块等其他途径联网或创建子进程时发现不了。与结果的回传一样，这里不防恶意的 pi。
+  - 沙箱删不掉时，结果不是 `ok` 的在 `details` 末尾加一条说明；结果是 `ok` 的只写到子进程的 stderr（宿主丢弃），`{ ok: true }` 的形状不变。子进程超时被强制结束时留下的沙箱，要等之后某一次比对开始时才删除；之后不再比对的，沙箱一直留在系统临时目录里。
 
 ## RPC 传输
 
@@ -594,7 +610,7 @@ macOS 的探测只使用 JavaScript 的 `stat`、`readdir`、`lstat`：定位最
 
 pi 1.5.0 的 `dist/utils/paths.js#getPathComparisonKey` 只在 Windows 折叠大小写，在 macOS 保留拼写；工具路径解析和读文件变体仍按 pi 的实际规则执行。hostkit 的 macOS NFC/大小写比较用于锁和访问范围校验，是额外的平台约束；因此明确拒绝大小写敏感卷，而不声称 pi 本身不支持这种卷。
 
-pi 的这些函数位于内部模块，不在包的公开导出里，所以 pi-hostkit 自行实现同样的规则。`checkPiRules` 在子进程中导入所装 pi 的内部模块逐项比对，见“pi 版本”。
+pi 的这些函数位于内部模块，不在包的公开导出里，所以 pi-hostkit 自行实现同样的规则。`checkPiRules` 在子进程中用所装 pi 公开的工具工厂在沙箱里实际执行文件类工具，核对它们访问的文件与这些规则的预测一致，见“pi 版本”；测试另把这些函数与 pi 的内部函数做函数级比对。
 
 ## 平台差异汇总
 
@@ -627,10 +643,10 @@ CI（`.github/workflows/ci.yml`）在 ubuntu-latest（cgroup 模式和快照模�
 - **Linux cgroup**：CI 开启用户 systemd 实例并要求 cgroup 可用；另建 `Delegate=yes` scope 的两个真实子 cgroup，验证整棵子树清理及局部查询故障时独立子树仍清理；另一轮以 `containment: "snapshot"` 覆盖快照模式。内部故障测试覆盖旧内核逐 PID 的 EPERM、身份和成员资格查询失败、部分子树及最终列举错误、已知身份与未知 scope 同时保留、人口和目录查询不明、pi 保底及 PID 复用。真实 user scope 中注入验证 I/O 失败，确认 `stop()` 解析为带 scope 哨兵的报告且可重复读取。
 - **密钥权限**：`ensurePrivateDir` 创建与收紧、`writePrivateFile` 排他且私有、父目录不私密时拒绝写入、Windows 上带私密 DACL 创建文件、`checkPrivate` 报告过宽的权限；macOS 上扩展 ACL 被报告并被 `ensurePrivateDir` 清除。
 - **本地磁盘**：系统临时目录被判为本地，不存在的路径按最深的已存在祖先检查。隔离注入覆盖远程挂载边界、目标/祖先查询失败、原生卷查询失败、根目录缺失及悬空链接的实际写入位置。Linux auto CI 使用本机 SSH 服务经 SSHFS 建立真实远程挂载，验证拒绝挂载内的新路径，并以不可遍历目录验证查询失败不能借用本地祖先的结论。
-- **规则核对**：`checkPiRules` 对所装 pi 返回 `ok`，不改变宿主的 `process.env` 和全局 HTTP dispatcher；按包目录和版本缓存，同一目录原地升级后用新模块比对。所装 pi 的文件类工具导入的路径函数与 `TOOL_PATH_IMPORTS` 一致（本机核对过 1.5.0、1.6.1、1.7.0，CI 跑名单中最旧和最新的版本）。用转导出真实模块的假 pi 包验证：1.7.0 起缺少 `agent-dir-arg.js` 为 `unverifiable`，1.7.0 之前可以没有、且先取走 `--agent-dir` 的为 `mismatch`；不做 `--agent-dir` 预解析、工具路径或读文件路径（异步）规则不同时为 `mismatch`，`details` 有条数上限；模块缺失、导出缺失、加载抛错、返回值或诊断形状不认识、工具改用别的路径函数时为 `unverifiable`。工具文件的引用：路径模块的其他写法（`.`、`..` 段，百分号编码，查询串和片段，绝对路径，`file:` URL，Windows 和 macOS 上的大小写变体）按同一文件识别，同样的具名导入结果为 `ok`；在具名导入之外另以命名空间、默认、别名、字符串名、副作用导入、重导出、`export *`、动态 `import()`（字面量、模板字符串）、`require`（含 `createRequire` 赋给的变量、直接调用和 `module.createRequire`）引用路径模块，动态 `import()` 或 `require` 的参数不是字面量，`require`、`createRequire` 被当作值传出，引用 `data:` URL、解析不了的包或不存在的文件，语法错误和读不了的文件，都为 `unverifiable`；引用 Node 内置模块、另一个包中的同名模块，注释和字符串里出现的路径模块名，不影响结果；子进程崩溃、超时、没有给出结果时为 `unverifiable` 且不缓存；pi 的模块经 stdout 或结果管道写入的内容不能冒充结果，不带换行的 stdout 输出也不影响结果；宿主不在时子进程卡在异步操作上会自行退出。
+- **规则核对**：`checkPiRules` 对所装 pi 返回 `ok`（本机核对过 1.5.0、1.6.1、1.7.0，CI 跑名单中最旧和最新的版本），不改变宿主的 `process.env` 和全局 HTTP dispatcher；按包目录和版本缓存，同一目录原地升级后用新模块比对。用转导出真实模块的假 pi 包验证：1.7.0 起缺少 `agent-dir-arg.js` 为 `unverifiable`，1.7.0 之前可以没有、且先取走 `--agent-dir` 的为 `mismatch`；不做 `--agent-dir` 预解析为 `mismatch`；read、write、edit、ls、grep、find 中任一工具不去掉开头的 `@` 都为 `mismatch`，`details` 有条数上限；结果只取决于工具的行为：经目录链接（Windows 上为 junction）加载、带查询串导入、用别名的 `createRequire` 取得路径函数的工具，规则相同时为 `ok`，不同时为 `mismatch`；有不一致时 write 不执行；工具执行时 `HOME`、`USERPROFILE` 和 agent 目录都在沙箱里，比对结束后沙箱已删除；比对开始时删除超过 1 小时的旧沙箱，名字不符、没有过期、不是目录或是链接的项不动；`fetch`、`net.connect`、DNS 查询被拦下且为 `unverifiable`，测试用的本地服务器收不到连接；grep 找到的占位 rg 是空文件，POSIX 上没有执行权限，运行它被拦下且为 `unverifiable`；grep、find 绕过 `operations` 为 `unverifiable`；模块或工厂缺失、加载抛错、包入口认不出、返回值或诊断形状不认识、工厂或执行抛错时为 `unverifiable`；子进程崩溃、超时、没有给出结果时为 `unverifiable` 且不缓存；pi 的模块经 stdout 或结果管道写入的内容不能冒充结果，不带换行的 stdout 输出也不影响结果；宿主不在时子进程卡在异步操作上会自行退出。
 - **已测名单**：`pi-tested.json` 格式正确、名单中的版本都受支持；矩阵取最旧和最新的版本（次版本线按数值排序）；格式错误的名单被拒；加入新次版本线后按顺序写回，已有的次版本线不能再加。
 - **定位 pi**：版本下限、没有上限、预发布后缀与解析不了的版本号及各自的 `unsupportedReason`、`piPath` 的两种写法和显式失败不回退、目录入口拒绝；agent 环境变量的 file URL、Windows shell 路径、波浪号和默认规范化差分边界；临时 HOME 的官方安装布局、环境变量优先级、激活版本切换、损坏 marker/路径穿越/版本不符/CLI 缺失后的 npm 回退；自动定位安装。测试通过隔离副本注入 npm 根目录，不依赖 CI 机器有官方安装。
-- **路径**：经 `checkPiRules` 与所装 pi 内部函数的差分比对（`resolveToolPath`、`resolveReadToolPath`、`normalizeWindowsShellPath`）、符号链接与不存在的部分、悬空链接、链接循环、`isWithin` 的前缀边界、三个平台的比较键；macOS 上大小写不同的路径共用一把会话写锁。
+- **路径**：`test/pirules-paths.test.mjs` 把 `resolveToolPath`、`resolveReadToolPath`、`normalizeWindowsShellPath` 与所装 pi 的内部函数做函数级差分比对，`checkPiRules` 的行为核对另在沙箱里实际执行工具；符号链接与不存在的部分、悬空链接、链接循环、`isWithin` 的前缀边界、三个平台的比较键；macOS 上大小写不同的路径共用一把会话写锁。
 - **故障注入**：记录路径探测抛错按损坏处理、获取或探测的意外异常后仍可重新取锁；严格存在性判断只把 ENOENT/ENODEV 当不存在，recorded scope 查询失败仍保留 cgroup 覆盖和未知 scope，gate 协议文件查询不明不能被其他已恢复候选掩盖；快照最后一次读取失败可见、单父查询失败保留独立分支。释放记录改名失败后锁与记录保持原样、可重试（含会话切换）；活写者和查询失败拒绝普通释放、显式切走可释放；单个后代 `EPERM` 或查询失败时其他后代与 pi 进程组继续清理，失败进入报告；RPC gate/命令/UI 有序背压、UTF-8/LF 字节限额、超限恢复、序列化抛错无 pending/计时器残留、写回调或同步写失败清理。Windows 验证 Global/SID 名称、创建的 owner/DACL、真实异主对象即使 DACL 允许 FullControl 也拒绝；CI 要求该异主测试执行，本机未提权可明确跳过。
 - **macOS 卷检测**：CI 用 `hdiutil` 创建并挂载真实大小写敏感 APFS 磁盘映像，在其中验证路径比较、待创建路径和会话锁被拒绝。隔离测试副本注入探测函数及文件系统调用，覆盖敏感、不明、权限错误、挂载边界、文件级挂载、大小写硬链接、符号链接目标；确认 `pi-hostkit/paths` 禁用 native 加载仍可工作。测试接口不进入生产源码或公开类型化 API；快照依赖注入只在不导出的内部模块，进程查询模拟只在显式启用 Node 测试模块 mock 的子进程中使用。没有生产环境变量测试开关。
 - **RPC 分帧**：只按 LF 切分（`U+2028`、`U+2029` 保留）、CR 去除、跨块拼接与多字节字符、记录上限、末尾半条记录、乱序响应、事件与 UI 请求分发、超时与迟到响应、超过 1024 次超时后迟到响应也不会交给复用了调用方 id 的新命令、非法 JSON、stdout 结束、监听器异常。

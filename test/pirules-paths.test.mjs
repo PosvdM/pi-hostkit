@@ -8,7 +8,7 @@ import { READ_PATH_VECTORS, WINDOWS_SHELL_PATH_VECTORS, toolPathCwds, toolPathIn
 import { piInstall, tempDir } from "./helpers.mjs";
 
 // hostkit 的路径函数与所装 pi 私有路径函数（dist/core/tools/path-utils.js、dist/utils/paths.js）的函数级
-// 差分比对。运行时的 checkPiRules 不再加载这两个模块，改为在沙箱里实际执行工具（test/pirules.test.mjs）；
+// 差分比对。运行时的 checkPiRules 不加载这两个模块，它在沙箱里实际执行工具（test/pirules.test.mjs）；
 // 行为核对执行不了的向量（UNC，非 Windows 平台上的 /c/、/mnt/、/cygdrive/ 形式）只由这里在 CI 的 pi 版本上
 // （名单中最旧和最新的版本）保证。
 

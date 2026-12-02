@@ -15,9 +15,9 @@
 | `src/index.ts` | 包入口，重新导出各模块的公开接口 |
 | `src/locate.ts` | `locatePi`、最低 pi 版本（`MIN_PI_VERSION`）和版本是否受支持的判断 |
 | `src/pirules.ts` | `checkPiRules`：拉起比对子进程、解析它的结果、按 pi 包目录和版本缓存 |
-| `src/pirules-child.ts` | 比对子进程：加载所给 pi 的私有模块，用差分向量比对参数解析和路径规则，核对文件类工具用的路径函数 |
-| `src/pirules-imports.ts` | 比对子进程用：以 acorn 解析工具文件，按 Node 的规则解析其中每个模块引用，找出从路径模块具名导入的名字 |
-| `src/pirules-vectors.ts` | 差分向量，`checkPiRules` 和测试共用 |
+| `src/pirules-child.ts` | 比对子进程：建沙箱、拦下联网和创建子进程，加载所给 pi 的参数模块用差分向量比对参数解析，再调用 `src/pirules-tools.ts` 核对工具；删除沙箱和以前留下的旧沙箱 |
+| `src/pirules-tools.ts` | 比对子进程用：沙箱的布置和环境变量、联网和创建子进程的拦截，从 pi 的包入口取工具工厂，在沙箱里执行 read、write、edit、ls、grep、find，核对它们访问的路径 |
+| `src/pirules-vectors.ts` | 差分向量和工具行为核对的沙箱布局，`checkPiRules` 和测试共用 |
 | `pi-tested.json` | hostkit 的已测名单，只供 CI 使用，见 [design.md](design.md#pi-版本) |
 | `scripts/pi-tested.mjs` | 读写已测名单：输出 CI 矩阵、判断某个版本的次版本线是否已在名单中、把版本加进名单 |
 | `src/rpc.ts` | `JsonlSplitter`（按 LF 分帧）和 `StdioRpcTransport`（命令与响应关联、事件分发、错误类） |
@@ -90,10 +90,11 @@ npm test
 | `test/cgroup-faults.test.mjs` | cgroup 旧内核退回、逐 PID 信号与查询错误、部分/最终列举失败、已知身份及未知哨兵、独立 pi 保底 |
 | `test/windows-mutex.test.mjs` | Windows mutex 的 owner、DACL、跨进程互斥、真实异主对象拒绝；CI 不允许异主测试跳过 |
 | `test/piargs.test.mjs` | pi 参数解析，含 `--agent-dir` 预解析 |
-| `test/pirules.test.mjs` | `checkPiRules`：与所装 pi 的差分比对、缓存、原地升级、不影响宿主进程，以及用假 pi 包构造的 `mismatch` 和 `unverifiable`（含子进程崩溃、超时和冒充结果）；工具文件中路径模块的各种引用写法 |
+| `test/pirules.test.mjs` | `checkPiRules`：所装 pi 返回 `ok`、缓存、原地升级、不影响宿主进程；用假 pi 包构造的 `mismatch`（各工具换用别的路径规则）和 `unverifiable`（含子进程崩溃、超时和冒充结果）；结果与工具代码的写法无关；沙箱、旧沙箱的清理、联网和创建子进程的拦截 |
+| `test/pirules-paths.test.mjs` | hostkit 的路径函数与所装 pi 的私有函数 `resolveToCwd`、`resolveReadPathAsync`、`normalizeWindowsShellPath` 的函数级差分比对，覆盖行为核对执行不了的输入（UNC，非 Windows 平台上的盘符形式） |
 | `test/pi-tested.test.mjs` | 已测名单的格式、CI 矩阵和加入新版本 |
 | `test/gate.test.mjs` | 启动门闩本身：用 `test/fixtures/marker-entry.mjs` 代替 pi 的入口，检查拒绝放行时入口没有加载、放行后入口拿到的参数和下一行输入 |
-| `test/paths.test.mjs` | 真实路径、比较键和 `--session` 路径；与所装 pi 的差分比对在 `test/pirules.test.mjs` |
+| `test/paths.test.mjs` | 真实路径、比较键和 `--session` 路径；与所装 pi 的差分比对在 `test/pirules-paths.test.mjs` |
 | `test/process.test.mjs` | `spawnManaged`、启动门闩、进程树终止、进程身份、`stopByIdentity`、Linux cgroup |
 | `test/locks.test.mjs` | 单实例锁、会话写锁、跨宿主恢复和 fail closed 的各种情况 |
 | `test/misc.test.mjs` | 密钥权限、本地磁盘检查、`locatePi` |
@@ -168,7 +169,7 @@ npm test
 ## 修改约定
 
 - **接口与行为**：修改公开接口、默认值或平台行为时，同步更新 [design.md](design.md)，并在 pi-pane、pi-agora 中检查引用它的文档。
-- **pi 版本**：新的 pi 版本由定时任务测试，合并它开的 PR 后加入 `pi-tested.json`，CI 矩阵随之改变。本地验证某个版本时，用 `PI_PACKAGE` 指向它跑 `test/pirules.test.mjs`，再跑全部测试；不一致时同步修改 `src/piargs.ts` 或 `src/paths.ts`，并在 `src/pirules-vectors.ts` 中补上能区分新旧规则的向量。design.md 中“依据”引用的 pi 文件和行号也要按新版本核对。修改 `MIN_PI_VERSION` 时，同时修改 README 和 design.md 中的最低版本、`test/misc.test.mjs` 与 `test/locate.test.mjs` 的边界用例，并从 `pi-tested.json` 中删除低于它的次版本线。
+- **pi 版本**：新的 pi 版本由定时任务测试，合并它开的 PR 后加入 `pi-tested.json`，CI 矩阵随之改变。本地验证某个版本时，用 `PI_PACKAGE` 指向它跑 `test/pirules.test.mjs` 和 `test/pirules-paths.test.mjs`，再跑全部测试；不一致时同步修改 `src/piargs.ts` 或 `src/paths.ts`，并在 `src/pirules-vectors.ts` 中补上能区分新旧规则的向量。design.md 中“依据”引用的 pi 文件和行号也要按新版本核对。修改 `MIN_PI_VERSION` 时，同时修改 README 和 design.md 中的最低版本、`test/misc.test.mjs` 与 `test/locate.test.mjs` 的边界用例，并从 `pi-tested.json` 中删除低于它的次版本线。
 - **会话写锁协议**：锁文件和 mutex 的名称与位置、会话 key 的算法、共享记录的格式和语义都属于协议 `v1`。修改其中任何一项都是不兼容修改，pane 和 agora 要同时升级；接入方使用后需要不兼容修改时改用新的协议版本名；现有 Global/SID 名称与释放语义使用 `v1`，见 design.md。
 - **启动门闩**：`src/gate.ts` 只依赖 `src/gate-protocol.ts` 和 Node 内置模块，不加载原生模块，在 pi 加载之前不做多余的事。修改放行行或退出码时，宿主和 gate 必须来自同一版本的 pi-hostkit。
 - **原生函数**：增加或修改原生函数时，同时修改对应的 C 文件和 `src/native.ts` 的 `NativeBinding`。只在部分平台存在的函数声明为可选，经 `nativeFn` 调用（不存在时抛出 `ENOTSUP`）。
@@ -176,4 +177,4 @@ npm test
 - **发信号和终止进程**：一律经过核对进程身份的函数（POSIX 用 `src/proctable.ts` 的 `signalProcess`，Linux 上经 pidfd；Windows 用按创建时间核对的 `terminateProcess`），不直接对 PID 调用 `process.kill`。没有 `cgroup.kill` 的内核上逐个终止 scope 成员时，同样经 `signalProcess`，并在发信号前核对该进程仍在这个 scope 里。
 - **进程表遍历**：按父子关系找后代用内部 `verifiedDescendants`，它在读完进程表后重新核对每个父进程，丢掉经由已换了进程的 PID 找到的行。快照提供逐父核对函数，将查询错误记入报告并只否决相关分支。`stopCgroup` 的调用方必须确认是 hostkit 自己的 scope，并提供有界的 settle 等待。
 - **pi 参数规则**：`src/piargs.ts` 照搬 pi 1.7.0 的 `applyAgentDirArg` 和 `parseArgs`（`parseArgs` 在 1.5.0 到 1.7.0 之间只有帮助文本和 `resumeFlags` 不同），`checkPiRules` 与所装 pi 的实现做差分比对。pi 增减选项或在 `main` 中增加参数预处理时同步修改，并补充差分向量。新的预处理让同一组参数在新旧版本中含义不同时，在 `PiArgRules` 中加一套规则：`src/locks.ts` 从命令行判断会话时对所有规则取保守的结论。
-- **工具用的路径函数**：pi 的文件类工具改用别的路径函数时，`checkPiRules` 返回 `unverifiable`。核对新函数的规则后，同步修改 `src/paths.ts`、`src/pirules-child.ts` 的比对和 `TOOL_PATH_IMPORTS`，以及 `test/pirules.test.mjs` 的 `TOOL_IMPORTS`。
+- **工具的路径规则**：`checkPiRules` 按 `src/paths.ts` 的规则预测工具访问的目标，在沙箱里执行 pi 的工具核对。pi 改了工具解析路径的规则时，同步修改 `src/paths.ts`，并在 `src/pirules-vectors.ts` 的 `toolBehaviorInputs`（行为核对）和 `toolPathInputs`（函数级比对）中补上能区分新旧规则的输入。pi 的工具工厂、`execute` 的参数或返回值、grep 和 find 的 `operations` 接口改变时，`checkPiRules` 返回 `unverifiable`，要同步修改 `src/pirules-tools.ts`。新增的输入必须能在沙箱里构造：解析结果落在沙箱之外的（如 UNC 路径）只放进函数级比对。
