@@ -133,6 +133,12 @@ jobs:
             exit 1
           fi
           dispatched=$(gh run list --workflow ci.yml --branch "$branch" --commit "$head" --event workflow_dispatch --limit 1 --json databaseId --jq length)
+          # 上面的判断只对 $head 成立。判断期间分支被更新了的，$head 的 CI 记录不能代表新提交，让这一步失败，重跑即可。
+          recheck=$(git ls-remote --exit-code origin "refs/heads/$branch" | cut -f1)
+          if [ "$recheck" != "$head" ]; then
+            echo "::error::分支 $branch 在判断是否已触发 CI 期间从 $head 更新到了 $recheck，请重跑本任务。"
+            exit 1
+          fi
           if [ "$dispatched" = 0 ]; then
             # return_run_details：接口返回这次运行的编号，用来核对它测的是不是刚才读到的提交。
             run_id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/dispatches" \
