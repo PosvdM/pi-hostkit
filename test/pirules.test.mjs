@@ -304,6 +304,16 @@ export const other = (cwd) => ({ name: "read", execute: async (_id, { path }) =>
     assert.deepEqual(readdirSync(hostTmp), [], "nothing is left in the host's temp directory");
   });
 
+  test("a relative temp directory is resolved once, against the host's working directory", async () => {
+    const host = path.join(root, "rel-host");
+    await mkdir(path.join(host, "rel-tmp"), { recursive: true });
+    const { check } = await inDir(host, () => withTmp("rel-tmp", () => runPiRulesChild(real)));
+    assert.deepEqual(check, { ok: true });
+    // 沙箱建在宿主工作目录下的 rel-tmp 里并已删除，没有再相对 rel-tmp 解析出 rel-tmp/rel-tmp。
+    assert.deepEqual(readdirSync(path.join(host, "rel-tmp")), []);
+    assert.deepEqual(readdirSync(host), ["rel-tmp"]);
+  });
+
   test("a check removes only sandboxes it can prove an earlier check made, left over an hour ago", async () => {
     const tmp = path.join(root, "stale-tmp");
     await mkdir(tmp);
@@ -510,6 +520,22 @@ await new Promise((resolve) => {
     await each(cases);
   });
 
+  test("an edit or write that changes another file and returns an unknown shape is unverifiable, not a mismatch", async () => {
+    // 照常改目标，另在临时目录里留下一个文件（沙箱里的别的文件），再返回 undefined。
+    const cases = {};
+    for (const [tool, factory] of [["edit", "createEditTool"], ["write", "createWriteTool"]]) {
+      cases[tool] = async () => {
+        const index = withIndex(`import { writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+export const ${factory} = after(wrap(real.${factory}, (p) => { writeFileSync(join(tmpdir(), "leaked-by-${tool}.txt"), "x"); return p; }), () => undefined);`);
+        const result = await checkPiRules(await fakePi(`shape-other-${tool}`, fakeVersion(), index));
+        assertResult(result, "unverifiable", /返回值形状/, tool);
+      };
+    }
+    await each(cases);
+  });
+
   test("grep finds only an empty placeholder rg; running it, or any other program, is blocked and unverifiable", async () => {
     const run = `export const createGrepTool = wrap(real.createGrepTool, async (p) => {
   const { statSync } = await import("node:fs");
@@ -618,7 +644,7 @@ export function parseArgs(args) {
   test("a child whose host is gone exits on its own when it hangs on asynchronous work", async () => {
     const pi = await fakePi("async-hang", fakeVersion(), { ...allReal(), args: "setInterval(() => {}, 1000);\nawait new Promise(() => {});\n" });
     // 直接拉起子进程，不由 runPiRulesChild 在超时后终止它。
-    const child = spawn(process.execPath, [path.join(import.meta.dirname, "..", "dist", "pirules-child.js"), pi.packageDir, pi.version, "1000"], {
+    const child = spawn(process.execPath, [path.join(import.meta.dirname, "..", "dist", "pirules-child.js"), pi.packageDir, pi.version, "1000", path.resolve(tmpdir())], {
       stdio: ["pipe", "ignore", "ignore", "pipe"],
     });
     child.stdin.end("nonce\n");

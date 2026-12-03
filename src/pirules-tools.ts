@@ -566,7 +566,8 @@ async function checkLs(factories: Record<ToolName, Factory>, box: Sandbox, lay: 
 /**
  * 执行一次改动文件的工具（edit、write），比较前后的快照。预测的目标存在且类型对时（write 的目标
  * 也可以不存在），只能是它被改成含 `marker` 的内容，新建的只有它和它的祖先目录；否则工具必须报
- * 预期的那类错，什么都不改。之后把沙箱恢复原样。
+ * 预期的那类错，什么都不改。工具正常返回时先检查返回值的形状，认不出就是 unverifiable，即使它还改了别的
+ * 文件（已有 mismatch 之后又出现 unverifiable 的，结果为 unverifiable）。之后把沙箱恢复原样。
  */
 async function checkMutation(
   name: "edit" | "write",
@@ -587,6 +588,7 @@ async function checkMutation(
   const after = snapshot(box);
   const changed = changes(before, after);
   try {
+    if (result.ok) toolText(name, result.value);
     const files = changed.filter((p) => after.get(p) !== "dir");
     const extra = files.filter((p) => key(p) !== key(predicted));
     const extraDirs = changed.filter((p) => after.get(p) === "dir" && !inside(p, predicted));
@@ -604,7 +606,6 @@ async function checkMutation(
       if (files.length) throw new Unverifiable(`${label(name, v)} 报错（${describe(result.error)}），却改动了 ${predicted}`);
       return;
     }
-    toolText(name, result.value);
     if (expected !== "ok") throw new Unverifiable(`${label(name, v)}：${where}，pi 没有报${ERROR_LABEL[expected]}的错`);
     if (files.length !== 1 || !readFileSync(predicted, "utf8").includes(marker)) {
       throw new Unverifiable(`${label(name, v)} 执行后 ${predicted} 的内容不是预期的结果`);

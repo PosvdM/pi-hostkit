@@ -90,7 +90,7 @@ npm test
 | `test/cgroup-faults.test.mjs` | cgroup 旧内核退回、逐 PID 信号与查询错误、部分/最终列举失败、已知身份及未知哨兵、独立 pi 保底 |
 | `test/windows-mutex.test.mjs` | Windows mutex 的 owner、DACL、跨进程互斥、真实异主对象拒绝；CI 不允许异主测试跳过 |
 | `test/piargs.test.mjs` | pi 参数解析，含 `--agent-dir` 预解析 |
-| `test/pirules.test.mjs` | `checkPiRules`：所装 pi 返回 `ok`、缓存、原地升级、不影响宿主进程；用假 pi 包构造的 `mismatch`（各工具换用别的路径规则、目标不存在时改访问别的目标、输出同时含诱饵、相对进程的工作目录或临时目录读写、包入口的条件导出顺序）和 `unverifiable`（含返回值形状不认识、子进程崩溃、超时和冒充结果）；结果与工具代码的写法无关；沙箱、旧沙箱的清理、各种联网和创建子进程途径的拦截 |
+| `test/pirules.test.mjs` | `checkPiRules`：所装 pi 返回 `ok`、缓存、原地升级、不影响宿主进程；用假 pi 包构造的 `mismatch`（各工具换用别的路径规则、目标不存在时改访问别的目标、输出同时含诱饵、相对进程的工作目录或临时目录读写、包入口的条件导出顺序）和 `unverifiable`（含返回值形状不认识、改了别的文件且返回值形状不认识、子进程崩溃、超时和冒充结果）；结果与工具代码的写法无关；沙箱（含相对路径的临时目录）、旧沙箱的清理、各种联网和创建子进程途径的拦截 |
 | `test/pirules-paths.test.mjs` | hostkit 的路径函数与所装 pi 的私有函数 `resolveToCwd`、`resolveReadPathAsync`、`normalizeWindowsShellPath` 的函数级差分比对，覆盖行为核对执行不了的输入（UNC，非 Windows 平台上的盘符形式） |
 | `test/pi-tested.test.mjs` | 已测名单的格式、CI 矩阵和加入新版本 |
 | `test/gate.test.mjs` | 启动门闩本身：用 `test/fixtures/marker-entry.mjs` 代替 pi 的入口，检查拒绝放行时入口没有加载、放行后入口拿到的参数和下一行输入 |

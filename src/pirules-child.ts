@@ -1,7 +1,8 @@
 // checkPiRules（src/pirules.ts）拉起的子进程：在一个干净的 Node 进程里比对所装 pi 与 hostkit 的规则，
 // 然后退出。参数解析用 pi 的私有模块做差分；文件类内置工具的路径规则在沙箱里实际执行工具核对
 // （src/pirules-tools.ts）。
-// 用法：node --experimental-import-meta-resolve pirules-child.js <pi 包目录> <pi 版本> <超时毫秒数>
+// 用法：node --experimental-import-meta-resolve pirules-child.js <pi 包目录> <pi 版本> <超时毫秒数> <临时目录>
+// <临时目录> 是父进程解析好的系统临时目录的绝对路径，沙箱建在它下面。
 //
 // 结果的回传：父进程把一次性标记写进 stdin 后关闭 stdin。子进程在加载 pi 的模块之前读出标记，
 // 比对完把 `<标记> <PiRulesCheck 的 JSON>` 一行写到文件描述符 PIRULES_RESULT_FD（一条单独的管道，
@@ -15,7 +16,6 @@
 
 import { writeSync } from "node:fs";
 import { lstat, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { parsePiArgs, type PiArgRules } from "./piargs.js";
@@ -209,12 +209,12 @@ async function removeStaleSandboxes(dir: string): Promise<void> {
   }
 }
 
-/** 在本进程内比对 `packageDir` 处的 pi（版本为 `version`），结束前删除沙箱。不会 reject。 */
-async function runCheck(packageDir: string, version: string): Promise<PiRulesCheck> {
-  await removeStaleSandboxes(tmpdir());
+/** 在本进程内比对 `packageDir` 处的 pi（版本为 `version`），沙箱建在临时目录 `temp` 下，结束前删除。不会 reject。 */
+async function runCheck(packageDir: string, version: string, temp: string): Promise<PiRulesCheck> {
+  await removeStaleSandboxes(temp);
   let root: string;
   try {
-    root = await realpath(await mkdtemp(path.join(tmpdir(), SANDBOX_PREFIX)));
+    root = await realpath(await mkdtemp(path.join(temp, SANDBOX_PREFIX)));
   } catch (error) {
     return { ok: false, reason: "unverifiable", details: [`无法创建比对用的临时目录：${describe(error)}`] };
   }
@@ -266,18 +266,18 @@ async function readNonce(): Promise<string> {
 }
 
 const nonce = await readNonce();
-const [packageArg, version, timeout] = process.argv.slice(2);
+const [packageArg, version, timeout, temp] = process.argv.slice(2);
 // 进入沙箱后工作目录会变，先换成绝对路径。
 const packageDir = packageArg === undefined ? undefined : path.resolve(packageArg);
 const timeoutMs = Number(timeout);
-if (!nonce || packageDir === undefined || version === undefined || !(timeoutMs > 0)) {
-  console.error("用法：pirules-child.js <pi 包目录> <pi 版本> <超时毫秒数>，stdin 为一次性标记");
+if (!nonce || packageDir === undefined || version === undefined || !(timeoutMs > 0) || temp === undefined || !path.isAbsolute(temp)) {
+  console.error("用法：pirules-child.js <pi 包目录> <pi 版本> <超时毫秒数> <临时目录的绝对路径>，stdin 为一次性标记");
   process.exit(2);
 }
 // 父进程被强制结束后不会再来终止本进程：比对卡在异步操作上时自己退出。卡在同步死循环里时
 // 这个定时器不会触发，见 docs/design.md 的“pi 版本”。
 setTimeout(() => process.exit(3), timeoutMs).unref();
-const result = await runCheck(packageDir, version).catch((error): PiRulesCheck => ({ ok: false, reason: "unverifiable", details: [describe(error)] }));
+const result = await runCheck(packageDir, version, temp).catch((error): PiRulesCheck => ({ ok: false, reason: "unverifiable", details: [describe(error)] }));
 writeSync(PIRULES_RESULT_FD, `${nonce} ${JSON.stringify(result)}\n`);
 // pi 的模块可能留下定时器或句柄，写完结果就退出，不等事件循环清空。
 process.exit(0);

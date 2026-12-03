@@ -72,6 +72,8 @@ export function parseChildResult(output: string, nonce: string): PiRulesCheck | 
 /**
  * 用 `process.execPath` 运行 `pirules-child.js` 比对 `install`，每次都是新的 Node 进程和模块缓存。子进程的
  * 工作目录是系统临时目录，不继承宿主的（宿主的工作目录可能是用户的项目）；子进程建好沙箱后再换到沙箱里。
+ * 临时目录在这里按宿主的工作目录解析成绝对路径，既作子进程的工作目录，也作为参数交给子进程建沙箱：
+ * TMPDIR 等是相对路径时，子进程若自己取 `tmpdir()`，会再相对已经换过的工作目录解析一次。
  * 一次性标记经 stdin 交给子进程，结果经文件描述符 `PIRULES_RESULT_FD` 的管道传回；子进程的 stdout
  * 丢弃。超时（随后强制终止子进程）、启动失败、退出码不为 0、结果管道的内容不是恰好一行带本次标记的
  * 结果时，返回 `unverifiable`。不会 reject。
@@ -81,8 +83,9 @@ export function runPiRulesChild(install: PiInstall, timeoutMs = PIRULES_TIMEOUT_
     const nonce = randomBytes(16).toString("hex");
     let child: ChildProcess;
     try {
-      child = spawn(process.execPath, [...CHILD_EXEC_ARGV, childPath, path.resolve(install.packageDir), install.version, String(timeoutMs)], {
-        cwd: tmpdir(),
+      const temp = path.resolve(tmpdir());
+      child = spawn(process.execPath, [...CHILD_EXEC_ARGV, childPath, path.resolve(install.packageDir), install.version, String(timeoutMs), temp], {
+        cwd: temp,
         stdio: ["pipe", "ignore", "pipe", "pipe"],
         windowsHide: true,
       });
