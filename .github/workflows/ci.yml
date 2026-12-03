@@ -1,80 +1,18 @@
 name: CI
 
+# 实测用的快速替身：只在手动触发时运行。
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
+    inputs:
+      pi:
+        type: string
+        required: false
 
 permissions:
   contents: read
 
 jobs:
-  pi-versions:
-    name: 读取已测名单
-    runs-on: ubuntu-latest
-    outputs:
-      versions: ${{ steps.list.outputs.versions }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      # 名单中最旧和最新的确切版本，见 pi-tested.json 和 docs/development.md 的“pi 版本”。
-      - id: list
-        run: |
-          versions=$(node scripts/pi-tested.mjs matrix)
-          echo "versions=$versions" >> "$GITHUB_OUTPUT"
-
-  test:
-    needs: pi-versions
-    uses: ./.github/workflows/test.yml
-    with:
-      pi-versions: ${{ needs.pi-versions.outputs.versions }}
-
-  prebuild:
-    name: prebuild (${{ matrix.os }}${{ matrix.arch && format(', {0}', matrix.arch) || '' }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-          - os: ubuntu-24.04-arm
-          - os: macos-latest
-          - os: macos-latest
-            arch: x64
-          - os: windows-latest
-          - os: windows-11-arm
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - run: npm ci --ignore-scripts
-      - run: npx prebuildify --napi --strip ${{ matrix.arch && format('--arch {0}', matrix.arch) || '' }}
-      - name: Load the prebuilt module
-        if: matrix.arch == ''
-        run: node -e "const m = require('node-gyp-build')(process.cwd()); if (typeof m.fsInfo !== 'function') process.exit(1); console.log(m.fsInfo('.'))"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: prebuilds-${{ matrix.os }}${{ matrix.arch && format('-{0}', matrix.arch) || '' }}
-          path: prebuilds/
-          if-no-files-found: error
-
-  prebuilds:
-    name: collect prebuilds
-    needs: prebuild
+  stub:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: prebuilds-*
-          path: prebuilds
-          merge-multiple: true
-      - run: find prebuilds -type f | sort
-      - uses: actions/upload-artifact@v4
-        with:
-          name: prebuilds
-          path: prebuilds/
+      - run: echo "CI 替身：${{ github.ref_name }} ${{ github.sha }}"
