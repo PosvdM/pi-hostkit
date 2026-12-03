@@ -147,9 +147,14 @@ jobs:
             fi
             echo "$sha"
           }
+          # 按分支、事件或提交过滤的运行查询在 GitHub 故障时会滞后，几分钟内查不到刚建的运行；只按 workflow 列出最近 100 次运行，再自己筛选。
+          dispatched_run() {
+            gh run list --workflow ci.yml --limit 100 --json databaseId,event,headBranch,headSha \
+              | jq -r --arg b "$branch" --arg h "$head" \
+                '[.[] | select(.event == "workflow_dispatch" and .headBranch == $b and .headSha == $h)][0].databaseId // empty'
+          }
           head=$(branch_head)
-          ci_run=$(gh run list --workflow ci.yml --branch "$branch" --commit "$head" --event workflow_dispatch --limit 1 \
-            --json databaseId --jq '.[0].databaseId // empty')
+          ci_run=$(dispatched_run)
           # 查询期间分支可能被更新：查到的是旧提交的记录，凭它跳过派发会漏测新提交。去重后再读一次，变了就让这一步失败，重跑本任务即可。
           after=$(branch_head)
           if [ "$after" != "$head" ]; then
@@ -193,18 +198,38 @@ jobs:
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$pr" -f title="$title" -f body="$body" > /dev/null
             echo "已同步 PR #$pr 的标题和正文。"
           }
-          sync_pr
 
           if [ -n "$ci_run" ]; then
-            echo "分支 $branch 的提交 $head 已手动触发过 CI（${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${ci_run}），不重复触发。"
+            ci_link="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${ci_run}"
+            # 版本相同、PR 已开、正文里已有这次运行的链接时什么都不缺，不改 PR 的标题和正文：PR 合并前每天都会以同一版本重跑，
+            # 不能每次都改写正文，覆盖维护者补写的内容。正文里没有这个链接（上次派发后这一步失败）时才同步正文，补上 CI 说明。
+            current_body=""
+            if [ "${order:-}" = same ] && [ -n "$pr" ]; then
+              current_body=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr" --jq '.body // ""')
+            fi
+            if [ -n "$current_body" ] && [[ "$current_body" =~ "$ci_link"([^0-9]|$) ]]; then
+              echo "PR #$pr 的正文已写有这次 CI 的链接，不改 PR。"
+            else
+              sync_pr
+            fi
+            echo "分支 $branch 的提交 $head 已手动触发过 CI（${ci_link}），不重复触发。"
             exit 0
           fi
+          sync_pr
           # return_run_details：接口返回这次运行的编号，用来核对它测的是不是刚才读到的提交。
           # 派发失败时这一步在这里失败，PR 正文里没有“已手动触发一次 CI”的说明；重跑本任务即可补上。
-          run_id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/dispatches" \
-            -f ref="$branch" -F return_run_details=true --jq .workflow_run_id)
+          dispatch=$(gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/dispatches" \
+            -f ref="$branch" -F return_run_details=true)
+          echo "$dispatch"
+          # 响应里没有运行编号时按上面的方式查找，派发之后要过一会儿才查得到，隔 5 秒查一次，最多等 60 秒。
+          run_id=$(jq -r '.workflow_run_id // empty' <<< "$dispatch" 2> /dev/null || true)
+          for attempt in $(seq 1 12); do
+            [[ "$run_id" =~ ^[0-9]+$ ]] && break
+            sleep 5
+            run_id=$(dispatched_run)
+          done
           if ! [[ "$run_id" =~ ^[0-9]+$ ]]; then
-            echo "::error::触发 CI 后没有拿到运行编号：${run_id}"
+            echo "::error::已在分支 $branch 上触发 CI，但响应里没有运行编号，60 秒内也没有查到这次运行；PR 正文不写 CI 说明。"
             exit 1
           fi
           # 刚派发的运行有时要过几秒才能读到（接口返回 404），隔 5 秒重试，最多读 6 次。读不到时这一步失败，
