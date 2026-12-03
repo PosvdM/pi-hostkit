@@ -6,14 +6,20 @@
 
 - Node.js 24 及以上和 npm。
 - 编译原生模块所需的工具链，见 [node-gyp 的安装说明](https://github.com/nodejs/node-gyp#installation)：Python 3，以及 C 编译器（macOS 为 Xcode Command Line Tools，Linux 为 gcc 和 make，Windows 为带“使用 C++ 的桌面开发”的 Visual Studio Build Tools）。
-- 运行测试需要支持范围内的 pi（1.5.x 或 1.6.x）：通过官方脚本或全局 npm 安装，或用环境变量 `PI_PACKAGE` 指向 pi 的包目录。未设置 `PI_PACKAGE` 时按 `locatePi` 的顺序定位，见 [design.md](design.md#定位-pi)。
+- 运行测试需要 pi 1.5.0 及以上的正式版：通过官方脚本或全局 npm 安装，或用环境变量 `PI_PACKAGE` 指向 pi 的包目录。未设置 `PI_PACKAGE` 时按 `locatePi` 的顺序定位，见 [design.md](design.md#定位-pi)。
 
 ## 源码结构
 
 | 路径 | 职责 |
 | --- | --- |
 | `src/index.ts` | 包入口，重新导出各模块的公开接口 |
-| `src/locate.ts` | `locatePi`、支持的 pi 版本区间（`SUPPORTED_PI_RANGE`） |
+| `src/locate.ts` | `locatePi`、最低 pi 版本（`MIN_PI_VERSION`）和版本是否受支持的判断 |
+| `src/pirules.ts` | `checkPiRules`：拉起比对子进程、解析它的结果、按 pi 包目录和版本缓存 |
+| `src/pirules-child.ts` | 比对子进程：建沙箱并写归属标记、拦下联网和创建子进程等操作，加载所给 pi 的参数模块用差分向量比对参数解析，再调用 `src/pirules-tools.ts` 核对工具；删除沙箱和以前留下的、有归属标记的旧沙箱 |
+| `src/pirules-tools.ts` | 比对子进程用：沙箱的布置、工作目录和环境变量，联网、创建子进程和线程等操作的拦截，按 Node 的模块解析找到 pi 的包入口并取工具工厂，在沙箱里执行 read、write、edit、ls、grep、find，核对它们访问的路径、报的错和返回值的形状 |
+| `src/pirules-vectors.ts` | 差分向量和工具行为核对的沙箱布局，`checkPiRules` 和测试共用 |
+| `pi-tested.json` | hostkit 的已测名单，只供 CI 使用，见 [design.md](design.md#pi-版本) |
+| `scripts/pi-tested.mjs` | 读写已测名单：输出 CI 矩阵、判断某个版本的次版本线是否已在名单中、把版本加进名单、与名单里同一条线的版本比较或替换；版本号只认严格的 `x.y.z` |
 | `src/rpc.ts` | `JsonlSplitter`（按 LF 分帧）和 `StdioRpcTransport`（命令与响应关联、事件分发、错误类） |
 | `src/process.ts` | `spawnManaged`、`ManagedProcess.stop`、`stopByIdentity`、`isSameProcess`；Linux cgroup scope 的检测与终止；快照模式的记录与终止 |
 | `src/snapshots.ts` | 快照记录及逐目标停止、错误收集、退出复查；父身份查询失败只丢弃相关分支，快照错误写入报告；不作为包入口导出 |
@@ -29,7 +35,7 @@
 | `src/native.ts` | 第一次使用时用 `node-gyp-build` 加载原生模块；`NativeBinding` 接口列出原生模块的全部函数 |
 | `src/native/hostkit_posix.c` | macOS 和 Linux 的原生模块：`flock` 锁（`flockAcquire`、`fdClose`）、`fsInfo`；仅 macOS：进程表（`processInfo`、`listProcesses`，用 `sysctl(KERN_PROC)`）、命令行（`processArgs`）、扩展 ACL（`aclEntryCount`、`aclClear`）；仅 Linux：pidfd（`pidfdOpen`、`pidfdSignal`） |
 | `src/native/hostkit_win.c` | Windows 的原生模块：进程表与身份（`NtQuerySystemInformation`）、命令行（拆成参数）、按身份终止进程、Job Object、命名 mutex、`fsInfo`、当前用户 SID、DACL 的设置与读取、带私密 DACL 创建文件（`createPrivateFile`） |
-| `src/piargs.ts` | 按 pi `parseArgs` 的规则解析 pi 参数，判断 pi 实际以 RPC 模式打开哪个会话文件（`spawnWriter` 校验和恢复时的候选判断） |
+| `src/piargs.ts` | 按 pi `applyAgentDirArg` 和 `parseArgs` 的规则解析 pi 参数，判断 pi 实际以 RPC 模式打开哪个会话文件（`spawnWriter` 校验和恢复时的候选判断） |
 | `binding.gyp` | 按平台选择 C 源文件；Windows 链接 `advapi32.lib`（ACL、令牌）和 `shell32.lib`（`CommandLineToArgvW`）；`NAPI_VERSION=8` |
 | `test/` | 测试，见“测试” |
 
@@ -83,9 +89,12 @@ npm test
 | `test/cgroup-subtree.test.mjs` | 真实委派 scope 的两棵子 cgroup；整体清理与部分查询失败时独立清理 |
 | `test/cgroup-faults.test.mjs` | cgroup 旧内核退回、逐 PID 信号与查询错误、部分/最终列举失败、已知身份及未知哨兵、独立 pi 保底 |
 | `test/windows-mutex.test.mjs` | Windows mutex 的 owner、DACL、跨进程互斥、真实异主对象拒绝；CI 不允许异主测试跳过 |
-| `test/piargs.test.mjs` | pi 参数解析；与所装 pi 的内部模块 `dist/cli/args.js` 的 `parseArgs` 差分比对 |
+| `test/piargs.test.mjs` | pi 参数解析，含 `--agent-dir` 预解析 |
+| `test/pirules.test.mjs` | `checkPiRules`：所装 pi 返回 `ok`、缓存、原地升级、不影响宿主进程；用假 pi 包构造的 `mismatch`（各工具换用别的路径规则、目标不存在时改访问别的目标、输出同时含诱饵、相对进程的工作目录或临时目录读写、包入口的条件导出顺序）和 `unverifiable`（含返回值形状不认识、改了别的文件且返回值形状不认识、子进程崩溃、超时和冒充结果）；结果与工具代码的写法无关；沙箱（含相对路径的临时目录）、旧沙箱的清理、各种联网和创建子进程途径的拦截 |
+| `test/pirules-paths.test.mjs` | hostkit 的路径函数与所装 pi 的私有函数 `resolveToCwd`、`resolveReadPathAsync`、`normalizeWindowsShellPath` 的函数级差分比对，覆盖行为核对执行不了的输入（UNC，非 Windows 平台上的盘符形式） |
+| `test/pi-tested.test.mjs` | 已测名单的格式、CI 矩阵和加入新版本 |
 | `test/gate.test.mjs` | 启动门闩本身：用 `test/fixtures/marker-entry.mjs` 代替 pi 的入口，检查拒绝放行时入口没有加载、放行后入口拿到的参数和下一行输入 |
-| `test/paths.test.mjs` | 路径规则；与所装 pi 的内部模块 `dist/utils/paths.js`、`dist/core/tools/path-utils.js` 的差分比对 |
+| `test/paths.test.mjs` | 真实路径、比较键和 `--session` 路径；与所装 pi 的差分比对在 `test/pirules-paths.test.mjs` |
 | `test/process.test.mjs` | `spawnManaged`、启动门闩、进程树终止、进程身份、`stopByIdentity`、Linux cgroup |
 | `test/locks.test.mjs` | 单实例锁、会话写锁、跨宿主恢复和 fail closed 的各种情况 |
 | `test/misc.test.mjs` | 密钥权限、本地磁盘检查、`locatePi` |
@@ -119,11 +128,11 @@ npm test
 
 ## CI
 
-`.github/workflows/ci.yml` 在推送到 main、提交 PR 和手动触发时运行。
+`.github/workflows/ci.yml` 在推送到 main、提交 PR 和手动触发时运行。`读取已测名单` 任务用 `node scripts/pi-tested.mjs matrix` 从 `pi-tested.json` 取出最旧和最新的确切版本，交给 `.github/workflows/test.yml`（可复用 workflow，只有 `pi-versions` 一个输入）运行全量测试。workflow 里不写死 pi 版本。
 
 `test` 任务：
 
-- 矩阵：pi 1.5.0 和 1.6.0 各一组；每组中 ubuntu-latest、macos-latest、windows-latest 各以 `containment=auto` 运行一次，ubuntu-latest 再以 `containment=snapshot` 运行一次，共 8 个任务。支持范围内的每个次版本至少测一个版本。
+- 矩阵：每个 pi 版本一组；每组中 ubuntu-latest、macos-latest、windows-latest 各以 `containment=auto` 运行一次，ubuntu-latest 再以 `containment=snapshot` 运行一次，每组 4 个任务。
 - 步骤：安装 Node 24，`npm ci`（构建原生模块和 `dist/`），全局安装矩阵指定的 pi 版本，`npm test`。`HOSTKIT_TEST_PI_VERSION` 设为同一版本。
 - Linux 的用户 systemd：运行器上没有登录会话，所以先 `sudo loginctl enable-linger "$USER"` 启动用户的 systemd 实例，等待 `/run/user/<uid>/bus` 出现，再把 `XDG_RUNTIME_DIR` 和 `DBUS_SESSION_BUS_ADDRESS` 写入后续步骤的环境。`auto` 模式下同时设置 `HOSTKIT_TEST_REQUIRE_CGROUP=1`。子树用例另建带 `Delegate=yes` 的 scope，创建两个实际子 cgroup；CI 不允许因缺少 cgroup 支持跳过。
 - macOS 用 `hdiutil create -fs "Case-sensitive APFS"` 创建 256 MiB 的大小写敏感 APFS 磁盘映像并挂载，在其中验证路径比较与会话锁拒绝；测试结束后卸载。
@@ -142,16 +151,35 @@ npm test
 
 每个任务 `npm ci --ignore-scripts` 后运行 `prebuildify --napi --strip`，非交叉编译的目标再用 `node-gyp-build` 加载一次并调用 `fsInfo`，然后上传 `prebuilds-<运行器>` artifact。`collect prebuilds` 任务把它们合并成一个 `prebuilds` artifact。预编译模块目前不随包分发，见 [README](../README.md#安装)。
 
+### 跟踪 pi 最新版
+
+`.github/workflows/pi-latest.yml` 每天 UTC 02:23 在默认分支上运行，也可以手动触发；手动触发时可以用 `version` 输入指定要测的版本，留空时取 npm 上 `@earendil-works/pi-coding-agent` 最新的正式版（`scripts/pi-tested.mjs latest` 从 `npm view … versions --json` 中挑选）。`latest` 标签可能指向预发布版，所以不用它。
+
+1. `确定 pi 版本`：版本不是 `x.y.z` 正式版时失败退出；输出版本、次版本线和这条线是否已在名单中。名单脚本只认严格的 `x.y.z`：各段是没有前导零的非负整数，与运行时 `isSupportedPiVersion` 按 SemVer 解析的规则一致；各子命令读到或要写入 `1.8.01` 这类版本号时报错退出，不写名单。修改其中一方的规则时同步修改另一方。
+2. `test`：用这个版本调用 `test.yml` 跑三平台全量测试。次版本线已在名单中时也照常测试，以便发现补丁版本带来的问题。
+3. `开 PR 加入已测名单`：测试通过且次版本线不在目标分支（触发运行的分支，定时运行时为 main）的名单中时，把这个版本写进分支 `pi-tested/<目标分支>/<次版本线>`（如 `pi-tested/main/1.8`）的名单，向目标分支开 PR，再用 workflow dispatch 接口（`POST …/actions/workflows/ci.yml/dispatches`）在该分支上触发一次普通 CI。同一条线只有一个分支和一个 PR，同一个名单键不会出现几个互相冲突的 PR。
+   - 分支不存在时，从测过的提交开分支，用 `scripts/pi-tested.mjs add` 写入名单。分支已存在时，用 `scripts/pi-tested.mjs compare` 比较分支名单里这条线的版本和这次的版本：这次的更高，在分支上追加一个普通提交更新名单（`scripts/pi-tested.mjs bump`，不 force push），同步 PR 的标题和正文，再触发一次 CI；相同，不改分支，只补上缺的 PR、CI 和 PR 正文里的 CI 说明；这次的更低，跳过，什么都不做；分支名单里没有这条线，报错。分支上的脚本可能比本次运行的旧，这一步先把本次运行的 `scripts/pi-tested.mjs` 复制到 `$RUNNER_TEMP`，切到分支后用它读写名单（`PI_TESTED_FILE` 指向工作区的名单）。
+   - `GITHUB_TOKEN` 开的 PR 不会直接运行 CI：GitHub 为它建的 `pull_request` 运行处于等待批准（`action_required`）状态，维护者在 PR 上批准后才执行；手动触发的那次 CI 不显示在 PR 的检查列表里。PR 正文写有这次定时跟踪运行的链接；只有手动触发 CI 成功后，正文才写“已手动触发一次 CI”、这次运行的链接和它测的提交。顺序是先开或同步 PR（还没触发 CI 时正文不写这句），再触发 CI，成功后把这句写进正文；触发失败时这一步失败，正文里没有这句。
+   - 这一步可以重跑，缺哪一步补哪一步。查 PR 时用 REST API 的 `head=<所有者>:<分支>` 在服务端过滤，只认本仓库这个分支开的、打开的 PR，fork 中同名分支开的 PR 不在结果中；没有打开的 PR（上次没开成或 PR 已关闭）时开一个新的。PR 合并前定时跟踪每天都会以同一版本重跑：版本相同、PR 已开、分支当前的提交已手动触发过 CI 且 PR 正文里已有这次运行的链接时，什么都不缺，不改 PR 的标题和正文，维护者在 PR 上补写的内容不会被覆盖。其他情况下，已有 PR 的标题或正文和应有的不同就更新；正文第一行是定时跟踪运行的链接，每次运行都不同，比较时不算它。推送分支用普通推送，分支在此期间被更新时推送被拒，这一步失败，重跑即可。维护者关闭某条线的 PR 后，只要目标分支的名单里还没有这条线，下一次定时跟踪仍会为它开 PR。
+   - 是否已触发 CI 按分支当前的提交判断：已有手动触发的 CI 运行时不再触发（分支上旧提交的运行不算）。查找时只按 workflow 列出最近 100 次 `ci.yml` 运行，再用 `jq` 按事件（`workflow_dispatch`）、分支和提交筛选：按分支、事件或提交过滤的运行查询（`gh run list --branch`、REST 的 `branch`/`head_sha` 参数）在 GitHub 故障时会滞后，几分钟内查不到刚派发的运行（2026-12-02 实测）。这项判断前后各读一次分支的提交，两次不同（判断期间分支被更新）时这一步失败，重跑即可。触发 CI 时带 `return_run_details`，从响应里取得运行编号；响应里没有编号时按上面的方式查找，隔 5 秒查一次，60 秒内查不到时这一步失败，PR 正文不写 CI 说明。拿到编号后再读这次运行测的提交。刚派发的运行有时要过几秒才能读到（接口返回 404），读取时隔 5 秒重试，最多读 6 次；仍读不到时这一步失败，PR 正文不写 CI 说明。读取分支提交之后、触发之前分支被更新的，这次运行测的是更新后的提交，任务照常成功并给出警告（更新后的提交可能已有一次手动触发的 CI，这时会多跑一次）。
+   - 派发成功但这一步后来失败时（如读运行信息重试 6 次仍是 404），重跑时查找能查到这次运行，不再派发，只把它写进 PR 正文。查找只看最近 100 次 `ci.yml` 运行，派发之后又有 100 次以上的运行时查不到它，重跑会再派发一次，只多耗一次 CI，不会漏测。
+4. `开 issue 报告失败`：测试失败时开标题为“pi <版本> 未通过 CI 测试”的 issue；已有同标题、未关闭的 issue 时在其中追加评论。
+
+脚本以 `bash -eo pipefail` 运行（workflow 的 `defaults.run.shell: bash`），管道中任何一步失败都让这一步失败，例如读不到分支的提交时不会按空值继续；查找已派发的 CI 时 `gh run list` 出错，这一步失败，不会把 `jq` 的空输出当成还没派发过而再派发一次。
+
+权限按任务给出：workflow 默认没有权限；读名单和测试只有 `contents: read`；开 PR 的任务有 `contents: write`、`pull-requests: write`、`actions: write`；开 issue 的任务只有 `issues: write`。开 PR 需要在仓库设置中打开“Allow GitHub Actions to create and approve pull requests”（API 字段 `can_approve_pull_request_reviews`）。public 仓库 60 天没有提交时 GitHub 会停用定时任务，需要在 Actions 页面重新启用。
+
 系统边界的逐检查点、故障注入与真实平台测试映射见 [failure-boundaries.md](failure-boundaries.md)；[设计不变式](design.md#故障处理不变式)约束测试预期。
 
 ## 修改约定
 
 - **接口与行为**：修改公开接口、默认值或平台行为时，同步更新 [design.md](design.md)，并在 pi-pane、pi-agora 中检查引用它的文档。
-- **支持的 pi 版本**：修改 `src/locate.ts` 的 `SUPPORTED_PI_RANGE` 之前，先用 `PI_PACKAGE` 指向新版本跑 `test/paths.test.mjs` 和 `test/piargs.test.mjs` 的差分测试，再跑全部测试；pi 的路径规则变化时同步修改 `src/paths.ts`。design.md 中“依据”引用的 pi 文件和行号也要按新版本核对。同时修改 README 和 design.md 中的版本范围、`test/misc.test.mjs` 与 `test/locate.test.mjs` 的范围边界用例，以及 CI 矩阵的 `pi` 版本。
+- **pi 版本**：新的 pi 版本由定时任务测试，合并它开的 PR 后加入 `pi-tested.json`，CI 矩阵随之改变。本地验证某个版本时，用 `PI_PACKAGE` 指向它跑 `test/pirules.test.mjs` 和 `test/pirules-paths.test.mjs`，再跑全部测试；不一致时同步修改 `src/piargs.ts` 或 `src/paths.ts`，并在 `src/pirules-vectors.ts` 中补上能区分新旧规则的向量。design.md 中“依据”引用的 pi 文件和行号也要按新版本核对。修改 `MIN_PI_VERSION` 时，同时修改 README 和 design.md 中的最低版本、`test/misc.test.mjs` 与 `test/locate.test.mjs` 的边界用例，并从 `pi-tested.json` 中删除低于它的次版本线。
 - **会话写锁协议**：锁文件和 mutex 的名称与位置、会话 key 的算法、共享记录的格式和语义都属于协议 `v1`。修改其中任何一项都是不兼容修改，pane 和 agora 要同时升级；接入方使用后需要不兼容修改时改用新的协议版本名；现有 Global/SID 名称与释放语义使用 `v1`，见 design.md。
 - **启动门闩**：`src/gate.ts` 只依赖 `src/gate-protocol.ts` 和 Node 内置模块，不加载原生模块，在 pi 加载之前不做多余的事。修改放行行或退出码时，宿主和 gate 必须来自同一版本的 pi-hostkit。
 - **原生函数**：增加或修改原生函数时，同时修改对应的 C 文件和 `src/native.ts` 的 `NativeBinding`。只在部分平台存在的函数声明为可选，经 `nativeFn` 调用（不存在时抛出 `ENOTSUP`）。
 - **`pi-hostkit/paths`**：`src/paths.ts` 不导入 `src/native.ts` 或其他会加载原生模块的文件，因为这个入口在 pi 进程里的扩展中使用。
 - **发信号和终止进程**：一律经过核对进程身份的函数（POSIX 用 `src/proctable.ts` 的 `signalProcess`，Linux 上经 pidfd；Windows 用按创建时间核对的 `terminateProcess`），不直接对 PID 调用 `process.kill`。没有 `cgroup.kill` 的内核上逐个终止 scope 成员时，同样经 `signalProcess`，并在发信号前核对该进程仍在这个 scope 里。
 - **进程表遍历**：按父子关系找后代用内部 `verifiedDescendants`，它在读完进程表后重新核对每个父进程，丢掉经由已换了进程的 PID 找到的行。快照提供逐父核对函数，将查询错误记入报告并只否决相关分支。`stopCgroup` 的调用方必须确认是 hostkit 自己的 scope，并提供有界的 settle 等待。
-- **pi 参数规则**：`src/piargs.ts` 照搬 pi 的 `parseArgs`（1.5.0 和 1.6.0 只有帮助文本不同），`test/piargs.test.mjs` 与所装 pi 的实现做差分比对。升级支持的 pi 版本时先跑这组测试，pi 增减选项时同步修改。
+- **pi 参数规则**：`src/piargs.ts` 照搬 pi 1.7.0 的 `applyAgentDirArg` 和 `parseArgs`（`parseArgs` 在 1.5.0 到 1.7.0 之间只有帮助文本和 `resumeFlags` 不同），`checkPiRules` 与所装 pi 的实现做差分比对。pi 增减选项或在 `main` 中增加参数预处理时同步修改，并补充差分向量。新的预处理让同一组参数在新旧版本中含义不同时，在 `PiArgRules` 中加一套规则：`src/locks.ts` 从命令行判断会话时对所有规则取保守的结论。
+- **工具的路径规则**：`checkPiRules` 按 `src/paths.ts` 的规则预测工具访问的目标，在沙箱里执行 pi 的工具核对。pi 改了工具解析路径的规则时，同步修改 `src/paths.ts`，并在 `src/pirules-vectors.ts` 的 `toolBehaviorInputs`（行为核对）和 `toolPathInputs`（函数级比对）中补上能区分新旧规则的输入。pi 的工具工厂、`execute` 的参数或返回值、grep 和 find 的 `operations` 接口改变时，`checkPiRules` 返回 `unverifiable`，要同步修改 `src/pirules-tools.ts`。新增的输入必须能在沙箱里构造：解析结果落在沙箱之外的（如 UNC 路径）只放进函数级比对。

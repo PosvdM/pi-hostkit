@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync } from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import { after, before, describe, test } from "node:test";
 import {
   canonicalPath,
@@ -9,86 +8,19 @@ import {
   comparisonKey,
   isAncestorOf,
   isWithin,
-  normalizeWindowsShellPath,
   environmentIndependentPathFor,
-  resolveReadToolPath,
-  resolveToolPath,
 } from "../dist/paths.js";
-import { isWin, piInstall, tempDir } from "./helpers.mjs";
+import { isWin, tempDir } from "./helpers.mjs";
+
+// 与所装 pi 私有路径函数的差分比对在 test/pirules-paths.test.mjs，向量在 src/pirules-vectors.ts；工具的行为核对在 test/pirules.test.mjs（checkPiRules）。
 
 let root;
 let cleanup;
-let pi; // pi's own (internal) path functions, for differential checks
 
 before(async () => {
   ({ dir: root, cleanup } = await tempDir("hostkit-paths-"));
-  const { packageDir } = await piInstall();
-  const utils = await import(pathToFileURL(path.join(packageDir, "dist", "utils", "paths.js")).href);
-  const tools = await import(pathToFileURL(path.join(packageDir, "dist", "core", "tools", "path-utils.js")).href);
-  pi = { ...utils, ...tools };
 });
 after(() => cleanup());
-
-const toolInputs = () => [
-  "a.txt",
-  "./dir/b.txt",
-  "../up.txt",
-  "dir/../c.txt",
-  "@a.txt",
-  "@@a.txt",
-  "~",
-  "~/notes.md",
-  "@~/notes.md",
-  "a\u00A0b.txt",
-  "a\u2003b\u3000c.txt",
-  "a\u202Fb.txt",
-  " leading-space.txt",
-  pathToFileURL(path.join(root, "via-url.txt")).href,
-  path.join(root, "abs.txt"),
-  "/c/Users/x.txt",
-  "/mnt/d/data/y.txt",
-  "/cygdrive/e/z.txt",
-  "//server/share/x",
-  "~\\win.txt",
-];
-
-describe("pi path rules (differential against the installed pi internals)", () => {
-  test("resolveToolPath matches pi resolveToCwd", () => {
-    for (const cwd of [root, path.join(root, "sub"), "~"]) {
-      for (const input of toolInputs()) {
-        assert.equal(resolveToolPath(input, cwd), pi.resolveToCwd(input, cwd), `input ${JSON.stringify(input)} cwd ${cwd}`);
-      }
-    }
-  });
-
-  test("resolveReadToolPath matches pi resolveReadPath for macOS screenshot, NFD and curly-quote names", () => {
-    const dir = path.join(root, "read");
-    mkdirSync(dir, { recursive: true });
-    const files = [
-      "Screenshot 2026-01-01 at 10.00.00\u202FAM.png",
-      "Capture d\u2019\u00E9cran.png".normalize("NFD"),
-      "plain.txt",
-      "e\u0301.txt", // NFD on disk
-    ];
-    for (const name of files) writeFileSync(path.join(dir, name), "x");
-    const inputs = [
-      "Screenshot 2026-01-01 at 10.00.00 AM.png",
-      "Capture d'\u00E9cran.png",
-      "plain.txt",
-      "\u00E9.txt",
-      "missing.txt",
-    ];
-    for (const input of inputs) {
-      assert.equal(resolveReadToolPath(input, dir), pi.resolveReadPath(input, dir), input);
-    }
-  });
-
-  test("normalizeWindowsShellPath matches pi", () => {
-    for (const input of ["/c/x", "/C", "/mnt/d/a/b", "/cygdrive/z/q", "/usr/bin", "//unc/x", "/c\\x", "c:/x", "/cc/x"]) {
-      assert.equal(normalizeWindowsShellPath(input), pi.normalizeWindowsShellPath(input), input);
-    }
-  });
-});
 
 describe("canonicalPath", () => {
   test("resolves symbolic links and keeps missing components", async () => {

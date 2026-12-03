@@ -360,6 +360,35 @@ describe("session writer lock", () => {
     await lock.release();
   });
 
+  test("a gate whose --session depends on the pi version is found when either reading names this session", async () => {
+    const f = await piFixture();
+    cleanups.push(f.cleanup);
+    const sessionFile = f.sessionPath("agent-dir");
+    const other = f.sessionPath("agent-dir-other");
+    await leaveStartingRecord(sessionFile);
+    const startGate = async (extra) => {
+      const gate = spawn(process.execPath, [path.join(here, "..", "dist", "gate.js"), ...(await piArgv(extra))], {
+        cwd: f.cwd,
+        env: f.env,
+        stdio: ["pipe", "ignore", "ignore"],
+        detached: !isWin,
+      });
+      children.add(gate);
+      await new Promise((resolve) => gate.once("spawn", resolve));
+      return gate;
+    };
+    // pi 1.5/1.6 写 sessionFile，pi 1.7 写 other。
+    const old = await startGate(["--session", other, "--agent-dir", "--session", sessionFile]);
+    // pi 1.7 写 sessionFile，pi 1.5/1.6 写 other。
+    const current = await startGate(["--session", sessionFile, "--agent-dir", "--session", other]);
+    const lock = await acquireWhenFree(sessionFile, "pi-pane");
+    assert.equal(await lock.recoverPreviousWriter({ ...FAST_STOP, assumeNoWriter: true }), "stopped");
+    assert.equal(lock.recoveryReports.length, 2);
+    await until(() => old.exitCode !== null || old.signalCode !== null, 5_000);
+    await until(() => current.exitCode !== null || current.signalCode !== null, 5_000);
+    await lock.release();
+  });
+
   test("a released pi that was never recorded cannot be ruled out: fail closed", async () => {
     const f = await piFixture();
     cleanups.push(f.cleanup);
@@ -452,6 +481,12 @@ describe("session writer lock", () => {
     await assert.rejects(lock.spawnWriter({ ...base, argv: await piArgv(["--session", homeRelative]) }), { code: "EINVAL" });
     await assert.rejects(lock.spawnWriter({ ...base, argv: await piArgv(["--session", path.relative(f.cwd, sessionFile)]) }), { code: "EINVAL" });
     await assert.rejects(lock.spawnWriter({ ...base, argv: await piArgv(["--tools", "+bash,read", "--session", sessionFile]) }), { code: "EINVAL" });
+    // pi 1.5/1.6 把 --agent-dir 当作未知选项，1.7 起取走它后面的一个参数：两种版本得到的会话不同。
+    const other = f.sessionPath("other");
+    await assert.rejects(lock.spawnWriter({ ...base, argv: await piArgv(["--session", sessionFile, "--agent-dir", "--session", other]) }), { code: "EINVAL" });
+    await assert.rejects(lock.spawnWriter({ ...base, argv: await piArgv(["--session", other, "--agent-dir", "--session", sessionFile]) }), { code: "EINVAL" });
+    // 只有一种版本会另选会话：-c 在 1.7 起是 --agent-dir 的值，在 1.5/1.6 是 --continue。
+    await assert.rejects(lock.spawnWriter({ ...base, argv: await piArgv(["--agent-dir", "-c", "--session", sessionFile]) }), { code: "EINVAL" });
     const writer = await lock.spawnWriter({ ...base, argv: await piArgv(["--session", sessionFile]) });
     await assert.rejects(lock.spawnWriter({ ...base, argv: await piArgv(["--session", sessionFile]) }), { code: "EHOSTKIT_LOCK_STATE" });
     await writer.stop(FAST_STOP);

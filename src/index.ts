@@ -1,5 +1,8 @@
-export { locatePi, isSupportedPiVersion, PI_PACKAGE_NAME, SUPPORTED_PI_RANGE } from "./locate.js";
-export type { PiInstall, LocatePiOptions } from "./locate.js";
+export { locatePi, isSupportedPiVersion, PI_PACKAGE_NAME, MIN_PI_VERSION, SUPPORTED_PI_RANGE } from "./locate.js";
+export type { PiInstall, PiUnsupportedReason, LocatePiOptions } from "./locate.js";
+
+export { checkPiRules } from "./pirules.js";
+export type { PiRulesCheck } from "./pirules.js";
 
 export { StdioRpcTransport, JsonlSplitter, RpcTimeoutError, RpcProtocolError, RpcClosedError, DEFAULT_MAX_RECORD_BYTES } from "./rpc.js";
 export type {
